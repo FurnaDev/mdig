@@ -5,6 +5,7 @@
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <windns.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,11 +21,9 @@
  * Returns 1 on success and writes the IP string into out_ip, otherwise returns 0.
  */
 static int get_active_dns_ipv4(char *out_ip, size_t out_len) {
-    /* Skip unnecessary address types to retrieve only network adapter configurations */
     ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_UNICAST;
     ULONG size = 0;
 
-    /* First call to determine the required buffer size */
     if (GetAdaptersAddresses(AF_INET, flags, NULL, NULL, &size) != ERROR_BUFFER_OVERFLOW) {
         return 0;
     }
@@ -33,10 +32,8 @@ static int get_active_dns_ipv4(char *out_ip, size_t out_len) {
     if (!adapters) return 0;
 
     int found = 0;
-    /* Second call to populate the adapter list */
     if (GetAdaptersAddresses(AF_INET, flags, NULL, adapters, &size) == NO_ERROR) {
         for (PIP_ADAPTER_ADDRESSES curr = adapters; curr != NULL; curr = curr->Next) {
-            /* Consider only operational (UP) interfaces */
             if (curr->OperStatus != IfOperStatusUp) continue;
 
             for (PIP_ADAPTER_DNS_SERVER_ADDRESS dns = curr->FirstDnsServerAddress;
@@ -62,26 +59,45 @@ static int get_active_dns_ipv4(char *out_ip, size_t out_len) {
 }
 
 /*
- * Converts an IPv4 address (a.b.c.d) into its reverse PTR domain name (d.c.b.a.in-addr.arpa).
- * Returns 1 if the IPv4 address is valid, 0 otherwise.
+ * Converts an IPv4 or IPv6 address into its reverse PTR domain name
+ * (*.in-addr.arpa for IPv4, *.ip6.arpa for IPv6).
+ * Returns 1 on success, 0 if the address is invalid.
  */
 static int build_ptr_name(const char *ip_str, char *out_ptr, size_t out_len) {
-    unsigned int a, b, c, d;
-    char extra;
+    struct in_addr v4;
+    struct in6_addr v6;
 
-    /* Ensure exactly 4 numeric octets with no trailing characters */
-    if (sscanf(ip_str, "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) != 4) {
-        return 0;
-    }
-    if (a > 255 || b > 255 || c > 255 || d > 255) {
-        return 0;
+    /* IPv4 -> d.c.b.a.in-addr.arpa */
+    if (inet_pton(AF_INET, ip_str, &v4) == 1) {
+        const unsigned char *b = (const unsigned char *)&v4.s_addr;
+        int n = snprintf(out_ptr, out_len, "%u.%u.%u.%u.in-addr.arpa",
+                         b[3], b[2], b[1], b[0]);
+        return (n > 0 && (size_t)n < out_len) ? 1 : 0;
     }
 
-    snprintf(out_ptr, out_len, "%u.%u.%u.%u.in-addr.arpa", d, c, b, a);
-    return 1;
+    /* IPv6 -> 32 reversed hex nibbles + .ip6.arpa */
+    if (inet_pton(AF_INET6, ip_str, &v6) == 1) {
+        size_t pos = 0;
+        for (int i = 15; i >= 0; i--) {
+            unsigned char byte = v6.s6_addr[i];
+            unsigned int low = byte & 0x0F;
+            unsigned int high = (byte >> 4) & 0x0F;
+
+            int written = snprintf(out_ptr + pos, out_len - pos, "%x.%x.", low, high);
+            if (written < 0 || pos + (size_t)written >= out_len) {
+                return 0;
+            }
+            pos += (size_t)written;
+        }
+
+        int tail = snprintf(out_ptr + pos, out_len - pos, "ip6.arpa");
+        return (tail > 0 && pos + (size_t)tail < out_len) ? 1 : 0;
+    }
+
+    return 0;
 }
 
-/* Maps a record type string (e.g., "A", "AAAA", "PTR") to the corresponding DNS_TYPE_* constant */
+/* Maps a record type string (e.g., "A", "AAAA", "PTR") to its DNS_TYPE_* constant */
 static WORD parse_qtype(const char *t) {
     if (!t) return DNS_TYPE_A;
     if (_stricmp(t, "A") == 0) return DNS_TYPE_A;
@@ -132,24 +148,295 @@ static void print_records(PDNS_RECORD rec) {
                 printf("\n");
                 break;
             default:
-                /* Fallback for record types not explicitly formatted */
                 printf("%s\t%lu\tIN\tTYPE%u\n", r->pName, (unsigned long)r->dwTtl, r->wType);
                 break;
         }
     }
 }
 
+/* Builds a DNS wire-format query packet into out_buf; returns length or -1 on error */
+static int build_dns_query_packet(
+    const char *qname,
+    WORD qtype,
+    uint16_t tx_id,
+    uint8_t *out_buf,
+    size_t out_cap
+) {
+    if (out_cap < 17) return -1;
+
+    memset(out_buf, 0, 12);
+    out_buf[0] = (uint8_t)((tx_id >> 8) & 0xFF);
+    out_buf[1] = (uint8_t)(tx_id & 0xFF);
+    /* Standard query with Recursion Desired (RD = 1) */
+    out_buf[2] = 0x01;
+    out_buf[3] = 0x00;
+    /* QDCOUNT = 1 */
+    out_buf[4] = 0x00;
+    out_buf[5] = 0x01;
+
+    size_t pos = 12;
+    const char *p = qname;
+
+    /* Encode domain labels: <len><label>...<0> */
+    while (*p) {
+        if (*p == '.') {
+            p++;
+            continue;
+        }
+        const char *dot = strchr(p, '.');
+        size_t len = dot ? (size_t)(dot - p) : strlen(p);
+        if (len == 0 || len > 63 || pos + 1 + len >= out_cap) {
+            return -1;
+        }
+        out_buf[pos++] = (uint8_t)len;
+        memcpy(out_buf + pos, p, len);
+        pos += len;
+        p = dot ? dot + 1 : p + len;
+    }
+
+    if (pos + 5 > out_cap) return -1;
+    out_buf[pos++] = 0x00; /* Root terminator */
+
+    /* QTYPE (big-endian) */
+    out_buf[pos++] = (uint8_t)((qtype >> 8) & 0xFF);
+    out_buf[pos++] = (uint8_t)(qtype & 0xFF);
+
+    /* QCLASS = IN (1) */
+    out_buf[pos++] = 0x00;
+    out_buf[pos++] = 0x01;
+
+    return (int)pos;
+}
+
+/* Reads a DNS domain name from a wire buffer, supporting RFC 1035 compression pointers */
+static int read_dns_name(
+    const uint8_t *buf,
+    size_t buf_len,
+    size_t offset,
+    char *out_name,
+    size_t out_cap,
+    size_t *next_offset_after_name
+) {
+    size_t pos = offset;
+    size_t out_pos = 0;
+    int jumped = 0;
+    int jumps = 0;
+
+    if (out_cap == 0) return 0;
+    out_name[0] = '\0';
+
+    while (pos < buf_len) {
+        if (++jumps > 32) return 0;
+
+        uint8_t len = buf[pos];
+        if ((len & 0xC0) == 0xC0) {
+            if (pos + 1 >= buf_len) return 0;
+            uint16_t ptr = (uint16_t)(((len & 0x3F) << 8) | buf[pos + 1]);
+            if (!jumped && next_offset_after_name) {
+                *next_offset_after_name = pos + 2;
+            }
+            jumped = 1;
+            pos = ptr;
+            continue;
+        }
+
+        if (len == 0) {
+            if (!jumped && next_offset_after_name) {
+                *next_offset_after_name = pos + 1;
+            }
+            if (out_pos == 0 && out_cap > 1) {
+                out_name[0] = '.';
+                out_name[1] = '\0';
+            }
+            return 1;
+        }
+
+        if ((len & 0xC0) != 0 || pos + 1 + len > buf_len) {
+            return 0;
+        }
+
+        if (out_pos > 0) {
+            if (out_pos + 1 >= out_cap) return 0;
+            out_name[out_pos++] = '.';
+        }
+        if (out_pos + len >= out_cap) return 0;
+
+        memcpy(out_name + out_pos, buf + pos + 1, len);
+        out_pos += len;
+        out_name[out_pos] = '\0';
+        pos += 1 + len;
+    }
+
+    return 0;
+}
+
+/* Sends a DNS query over UDP IPv6 to [server_ip6]:53 and prints answer records */
+static int query_dns_ipv6_udp(
+    const char *qname,
+    WORD qtype,
+    const char *qtype_label,
+    const struct in6_addr *server_ip6,
+    const char *server_str
+) {
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stderr, "WSAStartup fallita.\n");
+        return 1;
+    }
+
+    SOCKET sock = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock == INVALID_SOCKET) {
+        fprintf(stderr, "Impossibile creare socket UDP IPv6.\n");
+        WSACleanup();
+        return 1;
+    }
+
+    /* 3000 ms receive timeout */
+    DWORD timeout_ms = 3000;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout_ms, sizeof(timeout_ms));
+
+    struct sockaddr_in6 dest;
+    memset(&dest, 0, sizeof(dest));
+    dest.sin6_family = AF_INET6;
+    dest.sin6_port = htons(53);
+    dest.sin6_addr = *server_ip6;
+
+    uint8_t req_buf[512];
+    uint16_t tx_id = (uint16_t)(GetTickCount() & 0xFFFF);
+    int req_len = build_dns_query_packet(qname, qtype, tx_id, req_buf, sizeof(req_buf));
+    if (req_len <= 0) {
+        fprintf(stderr, "Errore nella costruzione del pacchetto DNS.\n");
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+
+    int sent = sendto(sock, (const char *)req_buf, req_len, 0,
+                      (const struct sockaddr *)&dest, sizeof(dest));
+    if (sent != req_len) {
+        fprintf(stderr, "Invio pacchetto UDP IPv6 fallito (errore Winsock %d).\n", WSAGetLastError());
+        closesocket(sock);
+        WSACleanup();
+        return 1;
+    }
+
+    uint8_t resp[4096];
+    int recv_len = recvfrom(sock, (char *)resp, sizeof(resp), 0, NULL, NULL);
+    closesocket(sock);
+
+    printf(";; SERVER: %s\n", server_str);
+    printf(";; QUESTION: %s IN %s\n\n", qname, qtype_label);
+
+    if (recv_len < 12) {
+        printf(";; Query failed or timed out over IPv6 UDP.\n");
+        WSACleanup();
+        return 1;
+    }
+
+    uint16_t qdcount = (uint16_t)((resp[4] << 8) | resp[5]);
+    uint16_t ancount = (uint16_t)((resp[6] << 8) | resp[7]);
+    uint16_t rcode = (uint16_t)(resp[3] & 0x0F);
+
+    if (rcode != 0) {
+        printf(";; Query failed with DNS RCODE: %u\n", (unsigned int)rcode);
+        WSACleanup();
+        return 1;
+    }
+
+    size_t pos = 12;
+    char name_buf[512];
+
+    /* Skip question section */
+    for (uint16_t i = 0; i < qdcount; i++) {
+        size_t next_pos = pos;
+        if (!read_dns_name(resp, (size_t)recv_len, pos, name_buf, sizeof(name_buf), &next_pos)) {
+            WSACleanup();
+            return 1;
+        }
+        if (next_pos + 4 > (size_t)recv_len) {
+            WSACleanup();
+            return 1;
+        }
+        pos = next_pos + 4;
+    }
+
+    /* Parse answer section */
+    for (uint16_t i = 0; i < ancount; i++) {
+        size_t next_pos = pos;
+        if (!read_dns_name(resp, (size_t)recv_len, pos, name_buf, sizeof(name_buf), &next_pos)) {
+            break;
+        }
+        if (next_pos + 10 > (size_t)recv_len) {
+            break;
+        }
+
+        uint16_t rtype = (uint16_t)((resp[next_pos] << 8) | resp[next_pos + 1]);
+        uint32_t ttl = (uint32_t)((resp[next_pos + 4] << 24) |
+                                  (resp[next_pos + 5] << 16) |
+                                  (resp[next_pos + 6] << 8)  |
+                                  resp[next_pos + 7]);
+        uint16_t rdlen = (uint16_t)((resp[next_pos + 8] << 8) | resp[next_pos + 9]);
+        size_t rdata_pos = next_pos + 10;
+
+        if (rdata_pos + rdlen > (size_t)recv_len) {
+            break;
+        }
+
+        if (rtype == DNS_TYPE_A && rdlen == 4) {
+            struct in_addr addr;
+            memcpy(&addr.s_addr, resp + rdata_pos, 4);
+            printf("%s\t%u\tIN\tA\t%s\n", name_buf, (unsigned int)ttl, inet_ntoa(addr));
+        } else if (rtype == DNS_TYPE_AAAA && rdlen == 16) {
+            struct in6_addr addr6;
+            memcpy(&addr6.s6_addr, resp + rdata_pos, 16);
+            char ip6_str[INET6_ADDRSTRLEN];
+            inet_ntop(AF_INET6, &addr6, ip6_str, sizeof(ip6_str));
+            printf("%s\t%u\tIN\tAAAA\t%s\n", name_buf, (unsigned int)ttl, ip6_str);
+        } else if (rtype == DNS_TYPE_PTR || rtype == DNS_TYPE_CNAME || rtype == DNS_TYPE_NS) {
+            const char *tname = (rtype == DNS_TYPE_PTR) ? "PTR" :
+                                (rtype == DNS_TYPE_CNAME) ? "CNAME" : "NS";
+            char target_name[512];
+            if (read_dns_name(resp, (size_t)recv_len, rdata_pos, target_name, sizeof(target_name), NULL)) {
+                printf("%s\t%u\tIN\t%s\t%s\n", name_buf, (unsigned int)ttl, tname, target_name);
+            }
+        } else if (rtype == DNS_TYPE_MX && rdlen >= 3) {
+            uint16_t pref = (uint16_t)((resp[rdata_pos] << 8) | resp[rdata_pos + 1]);
+            char mx_host[512];
+            if (read_dns_name(resp, (size_t)recv_len, rdata_pos + 2, mx_host, sizeof(mx_host), NULL)) {
+                printf("%s\t%u\tIN\tMX\t%u %s\n", name_buf, (unsigned int)ttl, (unsigned int)pref, mx_host);
+            }
+        } else if (rtype == DNS_TYPE_TXT) {
+            printf("%s\t%u\tIN\tTXT\t", name_buf, (unsigned int)ttl);
+            size_t tpos = rdata_pos;
+            size_t tend = rdata_pos + rdlen;
+            while (tpos < tend) {
+                uint8_t slen = resp[tpos++];
+                if (tpos + slen > tend) break;
+                printf("\"%.*s\" ", (int)slen, (const char *)(resp + tpos));
+                tpos += slen;
+            }
+            printf("\n");
+        } else {
+            printf("%s\t%u\tIN\tTYPE%u\n", name_buf, (unsigned int)ttl, (unsigned int)rtype);
+        }
+
+        pos = rdata_pos + rdlen;
+    }
+
+    WSACleanup();
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    char server_ip[INET_ADDRSTRLEN] = {0};
-    int has_server = 0;     /* 1 if the user explicitly passed @server */
-    int reverse_mode = 0;   /* 1 if the user passed -x <ipv4> */
+    char server_str[INET6_ADDRSTRLEN] = {0};
+    int has_server = 0;
+    int reverse_mode = 0;
     const char *target = NULL;
     const char *qtype_str = NULL;
 
-    /* Command-line argument parsing: supports @server, -x <ipv4>, or <name> [TYPE] in any order */
     for (int i = 1; i < argc; i++) {
         if (argv[i][0] == '@') {
-            snprintf(server_ip, sizeof(server_ip), "%s", argv[i] + 1);
+            snprintf(server_str, sizeof(server_str), "%s", argv[i] + 1);
             has_server = 1;
         } else if (strcmp(argv[i], "-x") == 0) {
             reverse_mode = 1;
@@ -164,13 +451,12 @@ int main(int argc, char **argv) {
     }
 
     if (!target) {
-        fprintf(stderr, "Uso: mdig [@server] [-x <ipv4> | <nome> [TIPO]]\n");
+        fprintf(stderr, "Uso: mdig [@server] [-x <ipv4|ipv6> | <nome> [TIPO]]\n");
         return 1;
     }
 
-    /* Fall back to the active Windows IPv4 DNS server if @server was not provided */
     if (!has_server) {
-        if (!get_active_dns_ipv4(server_ip, sizeof(server_ip))) {
+        if (!get_active_dns_ipv4(server_str, sizeof(server_str))) {
             fprintf(stderr, "Impossibile rilevare un server DNS IPv4 attivo.\n");
             return 1;
         }
@@ -178,33 +464,40 @@ int main(int argc, char **argv) {
 
     char qname[512];
     WORD qtype;
+    const char *qtype_label;
 
     if (reverse_mode) {
-        /* Convert IPv4 address into *.in-addr.arpa and force PTR query type */
         if (!build_ptr_name(target, qname, sizeof(qname))) {
-            fprintf(stderr, "Indirizzo IPv4 non valido per -x: %s\n", target);
+            fprintf(stderr, "Indirizzo IPv4 o IPv6 non valido per -x: %s\n", target);
             return 1;
         }
         qtype = DNS_TYPE_PTR;
+        qtype_label = "PTR";
     } else {
         snprintf(qname, sizeof(qname), "%s", target);
         qtype = parse_qtype(qtype_str);
+        qtype_label = qtype_str ? qtype_str : "A";
     }
 
-    /* Populate IP4_ARRAY only when targeting a specific DNS server */
+    struct in_addr saddr4;
+    struct in6_addr saddr6;
+
+    if (has_server && inet_pton(AF_INET6, server_str, &saddr6) == 1) {
+        return query_dns_ipv6_udp(qname, qtype, qtype_label, &saddr6, server_str);
+    }
+
     PIP4_ARRAY dns_servers = NULL;
     if (has_server) {
-        struct in_addr saddr;
-        if (inet_pton(AF_INET, server_ip, &saddr) != 1) {
-            fprintf(stderr, "Server DNS non valido: %s\n", server_ip);
+        if (inet_pton(AF_INET, server_str, &saddr4) != 1) {
+            fprintf(stderr, "Server DNS non valido: %s\n", server_str);
             return 1;
         }
         dns_servers = (PIP4_ARRAY)malloc(sizeof(IP4_ARRAY));
+        if (!dns_servers) return 1;
         dns_servers->AddrCount = 1;
-        dns_servers->AddrArray[0] = saddr.s_addr;
+        dns_servers->AddrArray[0] = saddr4.s_addr;
     }
 
-    /* Perform the DNS query bypassing the local resolver cache for fresh answers */
     PDNS_RECORD results = NULL;
     DNS_STATUS status = DnsQuery_A(
         qname,
@@ -215,12 +508,11 @@ int main(int argc, char **argv) {
         NULL
     );
 
-    printf(";; SERVER: %s%s\n", server_ip, has_server ? "" : " (Windows auto/DHCP)");
-    printf(";; QUESTION: %s IN %s\n\n", qname, reverse_mode ? "PTR" : (qtype_str ? qtype_str : "A"));
+    printf(";; SERVER: %s%s\n", server_str, has_server ? "" : " (Windows auto/DHCP)");
+    printf(";; QUESTION: %s IN %s\n\n", qname, qtype_label);
 
     if (status == ERROR_SUCCESS && results) {
         print_records(results);
-        /* Free the linked list allocated by DnsQuery_A */
         DnsRecordListFree(results, DnsFreeRecordList);
     } else {
         printf(";; Query failed with status: %ld\n", (long)status);
