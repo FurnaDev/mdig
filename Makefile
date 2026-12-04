@@ -2,7 +2,7 @@ CC ?= gcc
 CFLAGS ?= -O2 -Wall -Wextra
 LIBS ?= -ldnsapi -liphlpapi -lws2_32
 
-PREFIX ?= ~/.ucrt64/local
+PREFIX ?= /c/Users/lucaf/.ucrt64/local
 BINDIR ?= $(PREFIX)/bin
 
 TARGET := mdig.exe
