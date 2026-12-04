@@ -451,13 +451,13 @@ int main(int argc, char **argv) {
     }
 
     if (!target) {
-        fprintf(stderr, "Uso: mdig [@server] [-x <ipv4|ipv6> | <nome> [TIPO]]\n");
+        fprintf(stderr, "Usage: mdig [@server] [-x <ipv4|ipv6> | <name> [TYPE]]\n");
         return 1;
     }
 
     if (!has_server) {
         if (!get_active_dns_ipv4(server_str, sizeof(server_str))) {
-            fprintf(stderr, "Impossibile rilevare un server DNS IPv4 attivo.\n");
+            fprintf(stderr, "Cannot detect an active IPv4 DNS server.\n");
             return 1;
         }
     }
@@ -468,7 +468,7 @@ int main(int argc, char **argv) {
 
     if (reverse_mode) {
         if (!build_ptr_name(target, qname, sizeof(qname))) {
-            fprintf(stderr, "Indirizzo IPv4 o IPv6 non valido per -x: %s\n", target);
+            fprintf(stderr, "Invalid IPv4 or IPv6 address for -x: %s\n", target);
             return 1;
         }
         qtype = DNS_TYPE_PTR;
@@ -489,7 +489,7 @@ int main(int argc, char **argv) {
     PIP4_ARRAY dns_servers = NULL;
     if (has_server) {
         if (inet_pton(AF_INET, server_str, &saddr4) != 1) {
-            fprintf(stderr, "Server DNS non valido: %s\n", server_str);
+            fprintf(stderr, "Invalid DNS server: %s\n", server_str);
             return 1;
         }
         dns_servers = (PIP4_ARRAY)malloc(sizeof(IP4_ARRAY));
