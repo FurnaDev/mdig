@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 
+/* On MinGW-w64 (MSYS2 UCRT64), TXT is defined as DNS_TYPE_TEXT */
 #ifndef DNS_TYPE_TXT
 #define DNS_TYPE_TXT DNS_TYPE_TEXT
 #endif
@@ -48,15 +49,46 @@ static const root_hint_t ROOT_HINTS[] = {
 
 #define ROOT_HINT_COUNT (sizeof(ROOT_HINTS) / sizeof(ROOT_HINTS[0]))
 
+/* Forward declarations */
+static int read_dns_name(
+    const uint8_t *buf,
+    size_t buf_len,
+    size_t offset,
+    char *out_name,
+    size_t out_cap,
+    size_t *next_offset_after_name
+);
+
+static int send_udp_dns(
+    int af,
+    const void *server_addr,
+    const uint8_t *req_buf,
+    int req_len,
+    uint8_t *resp_buf,
+    int resp_cap,
+    double *rtt_ms
+);
+
+static int send_tcp_dns(
+    int af,
+    const void *server_addr,
+    const uint8_t *req_buf,
+    int req_len,
+    uint8_t *resp_buf,
+    int resp_cap,
+    double *rtt_ms
+);
+
 /*
- * Retrieves the first active IPv4 DNS server configured on an operational network adapter.
- * Returns 1 on success and writes the IP string into out_ip, otherwise returns 0.
+ * Retrieves the active DNS server from operational Windows adapters, preferring
+ * IPv6 over IPv4. Returns 1 on success and writes the address into out_ip
+ * (setting *out_af to AF_INET6 or AF_INET if non-NULL), otherwise returns 0.
  */
-static int get_active_dns_ipv4(char *out_ip, size_t out_len) {
+static int get_preferred_dns_server(char *out_ip, size_t out_len, int *out_af) {
     ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_UNICAST;
     ULONG size = 0;
 
-    if (GetAdaptersAddresses(AF_INET, flags, NULL, NULL, &size) != ERROR_BUFFER_OVERFLOW) {
+    if (GetAdaptersAddresses(AF_UNSPEC, flags, NULL, NULL, &size) != ERROR_BUFFER_OVERFLOW) {
         return 0;
     }
 
@@ -64,24 +96,59 @@ static int get_active_dns_ipv4(char *out_ip, size_t out_len) {
     if (!adapters) return 0;
 
     int found = 0;
-    if (GetAdaptersAddresses(AF_INET, flags, NULL, adapters, &size) == NO_ERROR) {
+
+    if (GetAdaptersAddresses(AF_UNSPEC, flags, NULL, adapters, &size) == NO_ERROR) {
+        /* Pass 1: Prefer IPv6 DNS server */
         for (PIP_ADAPTER_ADDRESSES curr = adapters; curr != NULL; curr = curr->Next) {
             if (curr->OperStatus != IfOperStatusUp) continue;
 
             for (PIP_ADAPTER_DNS_SERVER_ADDRESS dns = curr->FirstDnsServerAddress;
                  dns != NULL; dns = dns->Next) {
-                if (dns->Address.lpSockaddr && dns->Address.lpSockaddr->sa_family == AF_INET) {
-                    struct sockaddr_in *sa = (struct sockaddr_in *)dns->Address.lpSockaddr;
-                    char buf[INET_ADDRSTRLEN];
-                    if (inet_ntop(AF_INET, &sa->sin_addr, buf, sizeof(buf))) {
-                        if (strncmp(buf, "127.", 4) == 0 && dns->Next != NULL) continue;
-                        snprintf(out_ip, out_len, "%s", buf);
+                if (dns->Address.lpSockaddr && dns->Address.lpSockaddr->sa_family == AF_INET6) {
+                    struct sockaddr_in6 *sa6 = (struct sockaddr_in6 *)dns->Address.lpSockaddr;
+                    char buf[INET6_ADDRSTRLEN];
+		    if (inet_ntop(AF_INET6, &sa6->sin6_addr, buf, sizeof(buf))) {
+                    if (IN6_IS_ADDR_LOOPBACK(&sa6->sin6_addr) && dns->Next != NULL) continue;
+                    char tmp[INET6_ADDRSTRLEN + 16];
+                    int n;
+                    if (IN6_IS_ADDR_LINKLOCAL(&sa6->sin6_addr) && sa6->sin6_scope_id != 0) {
+                        n = snprintf(tmp, sizeof(tmp), "%s%%%lu", buf, (unsigned long)sa6->sin6_scope_id);
+                    } else {
+                        n = snprintf(tmp, sizeof(tmp), "%s", buf);
+                    }
+                    if (n > 0 && (size_t)n < sizeof(tmp) && (size_t)n < out_len) {
+                        memcpy(out_ip, tmp, (size_t)n + 1);
+                        if (out_af) *out_af = AF_INET6;
                         found = 1;
                         break;
+                    }
                     }
                 }
             }
             if (found) break;
+        }
+
+        /* Pass 2: Fallback to IPv4 DNS server */
+        if (!found) {
+            for (PIP_ADAPTER_ADDRESSES curr = adapters; curr != NULL; curr = curr->Next) {
+                if (curr->OperStatus != IfOperStatusUp) continue;
+
+                for (PIP_ADAPTER_DNS_SERVER_ADDRESS dns = curr->FirstDnsServerAddress;
+                     dns != NULL; dns = dns->Next) {
+                    if (dns->Address.lpSockaddr && dns->Address.lpSockaddr->sa_family == AF_INET) {
+                        struct sockaddr_in *sa4 = (struct sockaddr_in *)dns->Address.lpSockaddr;
+                        char buf[INET_ADDRSTRLEN];
+                        if (inet_ntop(AF_INET, &sa4->sin_addr, buf, sizeof(buf))) {
+                            if (strncmp(buf, "127.", 4) == 0 && dns->Next != NULL) continue;
+                            snprintf(out_ip, out_len, "%s", buf);
+                            if (out_af) *out_af = AF_INET;
+                            found = 1;
+                            break;
+                        }
+                    }
+                }
+                if (found) break;
+            }
         }
     }
 
@@ -92,6 +159,7 @@ static int get_active_dns_ipv4(char *out_ip, size_t out_len) {
 /*
  * Converts an IPv4 or IPv6 address into its reverse PTR domain name
  * (*.in-addr.arpa for IPv4, *.ip6.arpa for IPv6).
+ * Returns 1 on success, 0 if the address is invalid.
  */
 static int build_ptr_name(const char *ip_str, char *out_ptr, size_t out_len) {
     struct in_addr v4;
@@ -637,7 +705,7 @@ static size_t print_wire_section_records(
     return pos;
 }
 
-/* Looks up an IPv4 address for ns_name from additional records or recursive fallback */
+/* Looks up an IPv4 address for ns_name from additional records or fallback resolver */
 static int resolve_ns_ipv4(
     const char *ns_name,
     const uint8_t *resp,
@@ -649,7 +717,6 @@ static int resolve_ns_ipv4(
     char *out_ip,
     size_t out_len
 ) {
-    /* First scan ADDITIONAL section for glue A record */
     size_t pos = auth_start;
     char name_buf[512];
 
@@ -680,10 +747,14 @@ static int resolve_ns_ipv4(
         pos = rdata_pos + rdlen;
     }
 
-    /* Fallback: ask system/default resolver for NS's A record */
     if (fallback_resolver_ip && fallback_resolver_ip[0] != '\0') {
+        char clean_ip[INET6_ADDRSTRLEN];
+        snprintf(clean_ip, sizeof(clean_ip), "%s", fallback_resolver_ip);
+        char *pct = strchr(clean_ip, '%');
+        if (pct) *pct = '\0';
+
         struct in_addr raddr;
-        if (inet_pton(AF_INET, fallback_resolver_ip, &raddr) == 1) {
+        if (inet_pton(AF_INET, clean_ip, &raddr) == 1) {
             uint8_t qpkt[512], rbuf[2048];
             int qlen = build_dns_query_packet_ex(ns_name, DNS_TYPE_A, 0xBEEF, 1, qpkt, sizeof(qpkt));
             if (qlen > 0) {
@@ -779,7 +850,6 @@ static int run_trace_query(
         size_t after_ans = ans_pos;
         char name_buf[512];
 
-        /* Walk answer section */
         for (uint16_t i = 0; i < ancount; i++) {
             size_t np = after_ans;
             if (!read_dns_name(resp, (size_t)recv_len, after_ans, name_buf, sizeof(name_buf), &np)) break;
@@ -945,10 +1015,11 @@ static int run_dig_query(
 
     printf(";; Query time: %.1f msec\n", rtt_ms);
     if (af == AF_INET6) {
-        printf(";; SERVER: %s#53(%s) (%s)\n", server_str, server_str, proto_used);
+        printf(";; SERVER: %s#53(%s%s) (%s)\n",
+               server_str, server_str, is_auto_server ? ", auto" : "", proto_used);
     } else {
         printf(";; SERVER: %s#53(%s%s) (%s)\n",
-               server_str, server_str, is_auto_server ? ", DHCP" : "", proto_used);
+               server_str, server_str, is_auto_server ? ", auto" : "", proto_used);
     }
     printf(";; WHEN: %s\n", when_buf);
     printf(";; MSG SIZE  rcvd: %d\n\n", recv_len);
@@ -967,7 +1038,7 @@ static void print_help(const char *prog) {
         "A dig-like DNS lookup utility for MSYS2 / Windows.\n\n"
         "Arguments & Options:\n"
         "  @server          Query a specific DNS server (IPv4 or IPv6). Defaults to\n"
-        "                   the active IPv4 DNS server from Windows adapters.\n"
+        "                   an active DNS server from Windows adapters (IPv6 preferred).\n"
         "  -x <ipv4|ipv6>   Reverse DNS lookup (builds *.in-addr.arpa or *.ip6.arpa PTR).\n"
         "  <name>           Domain or host name to query.\n"
         "  [TYPE]           Query record type (default: A).\n"
@@ -991,13 +1062,14 @@ static void print_help(const char *prog) {
 int main(int argc, char **argv) {
     char server_str[INET6_ADDRSTRLEN] = {0};
     int has_server = 0;
+    int detected_af = AF_UNSPEC;
     int reverse_mode = 0;
     int short_mode = 0;
     int trace_mode = 0;
     const char *target = NULL;
     const char *qtype_str = NULL;
 
-for (int i = 1; i < argc; i++) {
+    for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_help(argv[0]);
             return 0;
@@ -1029,7 +1101,7 @@ for (int i = 1; i < argc; i++) {
     }
 
     if (!has_server) {
-        if (!get_active_dns_ipv4(server_str, sizeof(server_str))) {
+        if (!get_preferred_dns_server(server_str, sizeof(server_str), &detected_af)) {
             server_str[0] = '\0';
         }
     }
@@ -1063,18 +1135,23 @@ for (int i = 1; i < argc; i++) {
         exit_code = run_trace_query(qname, qtype, qtype_label, server_str, short_mode);
     } else {
         if (server_str[0] == '\0') {
-            fprintf(stderr, "Cannot detect an active IPv4 DNS server.\n");
+            fprintf(stderr, "Cannot detect an active DNS server.\n");
             WSACleanup();
             return 1;
         }
 
+        char clean_ip[INET6_ADDRSTRLEN];
+        snprintf(clean_ip, sizeof(clean_ip), "%s", server_str);
+        char *pct = strchr(clean_ip, '%');
+        if (pct) *pct = '\0';
+
         struct in_addr saddr4;
         struct in6_addr saddr6;
 
-        if (inet_pton(AF_INET6, server_str, &saddr6) == 1) {
+        if ((detected_af == AF_INET6 || has_server) && inet_pton(AF_INET6, clean_ip, &saddr6) == 1) {
             exit_code = run_dig_query(AF_INET6, &saddr6, server_str, !has_server,
                                       qname, qtype, qtype_label, short_mode);
-        } else if (inet_pton(AF_INET, server_str, &saddr4) == 1) {
+        } else if (inet_pton(AF_INET, clean_ip, &saddr4) == 1) {
             exit_code = run_dig_query(AF_INET, &saddr4, server_str, !has_server,
                                       qname, qtype, qtype_label, short_mode);
         } else {
