@@ -70,8 +70,7 @@ static int build_ptr_name(const char *ip_str, char *out_ptr, size_t out_len) {
     /* IPv4 -> d.c.b.a.in-addr.arpa */
     if (inet_pton(AF_INET, ip_str, &v4) == 1) {
         const unsigned char *b = (const unsigned char *)&v4.s_addr;
-        int n = snprintf(out_ptr, out_len, "%u.%u.%u.%u.in-addr.arpa",
-                         b[3], b[2], b[1], b[0]);
+        int n = snprintf(out_ptr, out_len, "%u.%u.%u.%u.in-addr.arpa", b[3], b[2], b[1], b[0]);
         return (n > 0 && (size_t)n < out_len) ? 1 : 0;
     }
 
@@ -137,8 +136,7 @@ static void print_records(PDNS_RECORD rec) {
                 printf("%s\t%lu\tIN\tNS\t%s\n", r->pName, (unsigned long)r->dwTtl, r->Data.NS.pNameHost);
                 break;
             case DNS_TYPE_MX:
-                printf("%s\t%lu\tIN\tMX\t%u %s\n", r->pName, (unsigned long)r->dwTtl,
-                       r->Data.MX.wPreference, r->Data.MX.pNameExchange);
+                printf("%s\t%lu\tIN\tMX\t%u %s\n", r->pName, (unsigned long)r->dwTtl, r->Data.MX.wPreference, r->Data.MX.pNameExchange);
                 break;
             case DNS_TYPE_TXT:
                 printf("%s\t%lu\tIN\tTXT\t", r->pName, (unsigned long)r->dwTtl);
