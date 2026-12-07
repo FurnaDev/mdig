@@ -9,7 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ctype.h>
+#include <time.h>
 
 /* On MinGW-w64 (MSYS2 UCRT64), the TXT record type is defined as DNS_TYPE_TEXT */
 #ifndef DNS_TYPE_TXT
@@ -67,14 +67,12 @@ static int build_ptr_name(const char *ip_str, char *out_ptr, size_t out_len) {
     struct in_addr v4;
     struct in6_addr v6;
 
-    /* IPv4 -> d.c.b.a.in-addr.arpa */
     if (inet_pton(AF_INET, ip_str, &v4) == 1) {
         const unsigned char *b = (const unsigned char *)&v4.s_addr;
         int n = snprintf(out_ptr, out_len, "%u.%u.%u.%u.in-addr.arpa", b[3], b[2], b[1], b[0]);
         return (n > 0 && (size_t)n < out_len) ? 1 : 0;
     }
 
-    /* IPv6 -> 32 reversed hex nibbles + .ip6.arpa */
     if (inet_pton(AF_INET6, ip_str, &v6) == 1) {
         size_t pos = 0;
         for (int i = 15; i >= 0; i--) {
@@ -96,7 +94,7 @@ static int build_ptr_name(const char *ip_str, char *out_ptr, size_t out_len) {
     return 0;
 }
 
-/* Maps a record type string (e.g., "A", "AAAA", "PTR") to its DNS_TYPE_* constant */
+/* Maps a record type string (e.g., "A", "AAAA", "SOA") to its DNS_TYPE_* constant */
 static WORD parse_qtype(const char *t) {
     if (!t) return DNS_TYPE_A;
     if (_stricmp(t, "A") == 0) return DNS_TYPE_A;
@@ -110,58 +108,37 @@ static WORD parse_qtype(const char *t) {
     return DNS_TYPE_A;
 }
 
-/* Prints DNS records returned by DnsQuery_A in a compact tabular format */
-static void print_records(PDNS_RECORD rec) {
-    for (PDNS_RECORD r = rec; r != NULL; r = r->pNext) {
-        switch (r->wType) {
-            case DNS_TYPE_A: {
-                struct in_addr addr;
-                addr.s_addr = r->Data.A.IpAddress;
-                printf("%s\t%lu\tIN\tA\t%s\n", r->pName, (unsigned long)r->dwTtl, inet_ntoa(addr));
-                break;
-            }
-            case DNS_TYPE_AAAA: {
-                char ip6[INET6_ADDRSTRLEN];
-                inet_ntop(AF_INET6, &r->Data.AAAA.Ip6Address, ip6, sizeof(ip6));
-                printf("%s\t%lu\tIN\tAAAA\t%s\n", r->pName, (unsigned long)r->dwTtl, ip6);
-                break;
-            }
-            case DNS_TYPE_PTR:
-                printf("%s\t%lu\tIN\tPTR\t%s\n", r->pName, (unsigned long)r->dwTtl, r->Data.PTR.pNameHost);
-                break;
-            case DNS_TYPE_CNAME:
-                printf("%s\t%lu\tIN\tCNAME\t%s\n", r->pName, (unsigned long)r->dwTtl, r->Data.CNAME.pNameHost);
-                break;
-            case DNS_TYPE_NS:
-                printf("%s\t%lu\tIN\tNS\t%s\n", r->pName, (unsigned long)r->dwTtl, r->Data.NS.pNameHost);
-                break;
-            case DNS_TYPE_MX:
-                printf("%s\t%lu\tIN\tMX\t%u %s\n", r->pName, (unsigned long)r->dwTtl, r->Data.MX.wPreference, r->Data.MX.pNameExchange);
-                break;
-            case DNS_TYPE_TXT:
-                printf("%s\t%lu\tIN\tTXT\t", r->pName, (unsigned long)r->dwTtl);
-                for (DWORD i = 0; i < r->Data.TXT.dwStringCount; i++) {
-                    printf("\"%s\" ", r->Data.TXT.pStringArray[i]);
-                }
-                printf("\n");
-                break;
-            case DNS_TYPE_SOA:
-                printf("%s\t%lu\tIN\tSOA\t%s %s %lu %lu %lu %lu %lu\n",
-                       r->pName,
-                       (unsigned long)r->dwTtl,
-                       r->Data.SOA.pNamePrimaryServer,
-                       r->Data.SOA.pNameAdministrator,
-                       (unsigned long)r->Data.SOA.dwSerialNo,
-                       (unsigned long)r->Data.SOA.dwRefresh,
-                       (unsigned long)r->Data.SOA.dwRetry,
-                       (unsigned long)r->Data.SOA.dwExpire,
-                       (unsigned long)r->Data.SOA.dwDefaultTtl);
-                break;
-            default:
-                printf("%s\t%lu\tIN\tTYPE%u\n", r->pName, (unsigned long)r->dwTtl, r->wType);
-                break;
-        }
+static const char *opcode_name(uint8_t opcode) {
+    switch (opcode) {
+        case 0: return "QUERY";
+        case 1: return "IQUERY";
+        case 2: return "STATUS";
+        case 4: return "NOTIFY";
+        case 5: return "UPDATE";
+        default: return "UNKNOWN";
     }
+}
+
+static const char *rcode_name(uint8_t rcode) {
+    switch (rcode) {
+        case 0:  return "NOERROR";
+        case 1:  return "FORMERR";
+        case 2:  return "SERVFAIL";
+        case 3:  return "NXDOMAIN";
+        case 4:  return "NOTIMP";
+        case 5:  return "REFUSED";
+        case 6:  return "YXDOMAIN";
+        case 7:  return "YXRRSET";
+        case 8:  return "NXRRSET";
+        case 9:  return "NOTAUTH";
+        case 10: return "NOTZONE";
+        default: return "RCODE_ERR";
+    }
+}
+
+static double elapsed_ms(LARGE_INTEGER start, LARGE_INTEGER end, LARGE_INTEGER freq) {
+    if (freq.QuadPart <= 0) return 0.0;
+    return ((double)(end.QuadPart - start.QuadPart) * 1000.0) / (double)freq.QuadPart;
 }
 
 /* Builds a DNS wire-format query packet into out_buf; returns length or -1 on error */
@@ -187,7 +164,6 @@ static int build_dns_query_packet(
     size_t pos = 12;
     const char *p = qname;
 
-    /* Encode domain labels: <len><label>...<0> */
     while (*p) {
         if (*p == '.') {
             p++;
@@ -205,13 +181,9 @@ static int build_dns_query_packet(
     }
 
     if (pos + 5 > out_cap) return -1;
-    out_buf[pos++] = 0x00; /* Root terminator */
-
-    /* QTYPE (big-endian) */
+    out_buf[pos++] = 0x00;
     out_buf[pos++] = (uint8_t)((qtype >> 8) & 0xFF);
     out_buf[pos++] = (uint8_t)(qtype & 0xFF);
-
-    /* QCLASS = IN (1) */
     out_buf[pos++] = 0x00;
     out_buf[pos++] = 0x01;
 
@@ -280,143 +252,231 @@ static int read_dns_name(
     return 0;
 }
 
-/* Sends a DNS query over UDP IPv6 to [server_ip6]:53 and prints answer records */
-static int query_dns_ipv6_udp(
-    const char *qname,
-    WORD qtype,
-    const char *qtype_label,
-    const struct in6_addr *server_ip6,
-    const char *server_str
+/* Sends a DNS query over UDP (IPv4 or IPv6) and measures round-trip time */
+static int send_udp_dns(
+    int af,
+    const void *server_addr,
+    const uint8_t *req_buf,
+    int req_len,
+    uint8_t *resp_buf,
+    int resp_cap,
+    double *rtt_ms
 ) {
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        fprintf(stderr, "WSAStartup fallita.\n");
-        return 1;
-    }
-
-    SOCKET sock = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+    SOCKET sock = socket(af, SOCK_DGRAM, IPPROTO_UDP);
     if (sock == INVALID_SOCKET) {
-        fprintf(stderr, "Impossibile creare socket UDP IPv6.\n");
-        WSACleanup();
-        return 1;
+        return -1;
     }
 
-    /* 3000 ms receive timeout */
     DWORD timeout_ms = 3000;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout_ms, sizeof(timeout_ms));
 
-    struct sockaddr_in6 dest;
+    struct sockaddr_storage dest;
     memset(&dest, 0, sizeof(dest));
-    dest.sin6_family = AF_INET6;
-    dest.sin6_port = htons(53);
-    dest.sin6_addr = *server_ip6;
+    int dest_len = 0;
 
-    uint8_t req_buf[512];
-    uint16_t tx_id = (uint16_t)(GetTickCount() & 0xFFFF);
-    int req_len = build_dns_query_packet(qname, qtype, tx_id, req_buf, sizeof(req_buf));
-    if (req_len <= 0) {
-        fprintf(stderr, "Errore nella costruzione del pacchetto DNS.\n");
+    if (af == AF_INET) {
+        struct sockaddr_in *s4 = (struct sockaddr_in *)&dest;
+        s4->sin_family = AF_INET;
+        s4->sin_port = htons(53);
+        s4->sin_addr = *(const struct in_addr *)server_addr;
+        dest_len = sizeof(*s4);
+    } else if (af == AF_INET6) {
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&dest;
+        s6->sin6_family = AF_INET6;
+        s6->sin6_port = htons(53);
+        s6->sin6_addr = *(const struct in6_addr *)server_addr;
+        dest_len = sizeof(*s6);
+    } else {
         closesocket(sock);
-        WSACleanup();
-        return 1;
+        return -1;
     }
+
+    LARGE_INTEGER freq, t0, t1;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
 
     int sent = sendto(sock, (const char *)req_buf, req_len, 0,
-                      (const struct sockaddr *)&dest, sizeof(dest));
+                      (const struct sockaddr *)&dest, dest_len);
     if (sent != req_len) {
-        fprintf(stderr, "Invio pacchetto UDP IPv6 fallito (errore Winsock %d).\n", WSAGetLastError());
         closesocket(sock);
-        WSACleanup();
-        return 1;
+        return -1;
     }
 
-    uint8_t resp[4096];
-    int recv_len = recvfrom(sock, (char *)resp, sizeof(resp), 0, NULL, NULL);
+    int recv_len = recvfrom(sock, (char *)resp_buf, resp_cap, 0, NULL, NULL);
+    QueryPerformanceCounter(&t1);
     closesocket(sock);
 
-    printf(";; SERVER: %s\n", server_str);
-    printf(";; QUESTION: %s IN %s\n\n", qname, qtype_label);
+    if (recv_len > 0 && rtt_ms) {
+        *rtt_ms = elapsed_ms(t0, t1, freq);
+    }
+    return recv_len;
+}
 
-    if (recv_len < 12) {
-        printf(";; Query failed or timed out over IPv6 UDP.\n");
-        WSACleanup();
-        return 1;
+/* Sends a DNS query over TCP (RFC 1035 2-byte length prefix) as fallback when TC=1 */
+static int send_tcp_dns(
+    int af,
+    const void *server_addr,
+    const uint8_t *req_buf,
+    int req_len,
+    uint8_t *resp_buf,
+    int resp_cap,
+    double *rtt_ms
+) {
+    if (req_len < 0 || req_len > 65535 || resp_cap < 12) return -1;
+
+    SOCKET sock = socket(af, SOCK_STREAM, IPPROTO_TCP);
+    if (sock == INVALID_SOCKET) {
+        return -1;
     }
 
-    uint16_t qdcount = (uint16_t)((resp[4] << 8) | resp[5]);
-    uint16_t ancount = (uint16_t)((resp[6] << 8) | resp[7]);
-    uint16_t rcode = (uint16_t)(resp[3] & 0x0F);
+    DWORD timeout_ms = 4000;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout_ms, sizeof(timeout_ms));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout_ms, sizeof(timeout_ms));
 
-    if (rcode != 0) {
-        printf(";; Query failed with DNS RCODE: %u\n", (unsigned int)rcode);
-        WSACleanup();
-        return 1;
+    struct sockaddr_storage dest;
+    memset(&dest, 0, sizeof(dest));
+    int dest_len = 0;
+
+    if (af == AF_INET) {
+        struct sockaddr_in *s4 = (struct sockaddr_in *)&dest;
+        s4->sin_family = AF_INET;
+        s4->sin_port = htons(53);
+        s4->sin_addr = *(const struct in_addr *)server_addr;
+        dest_len = sizeof(*s4);
+    } else if (af == AF_INET6) {
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&dest;
+        s6->sin6_family = AF_INET6;
+        s6->sin6_port = htons(53);
+        s6->sin6_addr = *(const struct in6_addr *)server_addr;
+        dest_len = sizeof(*s6);
+    } else {
+        closesocket(sock);
+        return -1;
     }
 
-    size_t pos = 12;
+    LARGE_INTEGER freq, t0, t1;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+
+    if (connect(sock, (const struct sockaddr *)&dest, dest_len) != 0) {
+        closesocket(sock);
+        return -1;
+    }
+
+    uint8_t tcp_req[2 + 512];
+    if ((size_t)req_len + 2 > sizeof(tcp_req)) {
+        closesocket(sock);
+        return -1;
+    }
+    tcp_req[0] = (uint8_t)((req_len >> 8) & 0xFF);
+    tcp_req[1] = (uint8_t)(req_len & 0xFF);
+    memcpy(tcp_req + 2, req_buf, (size_t)req_len);
+
+    int total_sent = 0;
+    while (total_sent < req_len + 2) {
+        int n = send(sock, (const char *)(tcp_req + total_sent), (req_len + 2) - total_sent, 0);
+        if (n <= 0) {
+            closesocket(sock);
+            return -1;
+        }
+        total_sent += n;
+    }
+
+    uint8_t len_hdr[2];
+    int hdr_read = 0;
+    while (hdr_read < 2) {
+        int n = recv(sock, (char *)(len_hdr + hdr_read), 2 - hdr_read, 0);
+        if (n <= 0) {
+            closesocket(sock);
+            return -1;
+        }
+        hdr_read += n;
+    }
+
+    uint16_t msg_len = (uint16_t)((len_hdr[0] << 8) | len_hdr[1]);
+    if (msg_len == 0 || (int)msg_len > resp_cap) {
+        closesocket(sock);
+        return -1;
+    }
+
+    int recvd = 0;
+    while (recvd < (int)msg_len) {
+        int n = recv(sock, (char *)(resp_buf + recvd), (int)msg_len - recvd, 0);
+        if (n <= 0) {
+            closesocket(sock);
+            return -1;
+        }
+        recvd += n;
+    }
+
+    QueryPerformanceCounter(&t1);
+    closesocket(sock);
+
+    if (rtt_ms) {
+        *rtt_ms = elapsed_ms(t0, t1, freq);
+    }
+    return recvd;
+}
+
+static size_t print_wire_section_records(
+    const uint8_t *resp,
+    size_t resp_len,
+    size_t start_offset,
+    uint16_t count,
+    const char *section_title
+) {
+    size_t pos = start_offset;
+    if (count > 0 && section_title) {
+        printf("%s\n", section_title);
+    }
+
     char name_buf[512];
-
-    /* Skip question section */
-    for (uint16_t i = 0; i < qdcount; i++) {
+    for (uint16_t i = 0; i < count; i++) {
         size_t next_pos = pos;
-        if (!read_dns_name(resp, (size_t)recv_len, pos, name_buf, sizeof(name_buf), &next_pos)) {
-            WSACleanup();
-            return 1;
-        }
-        if (next_pos + 4 > (size_t)recv_len) {
-            WSACleanup();
-            return 1;
-        }
-        pos = next_pos + 4;
-    }
-
-    /* Parse answer section */
-    for (uint16_t i = 0; i < ancount; i++) {
-        size_t next_pos = pos;
-        if (!read_dns_name(resp, (size_t)recv_len, pos, name_buf, sizeof(name_buf), &next_pos)) {
+        if (!read_dns_name(resp, resp_len, pos, name_buf, sizeof(name_buf), &next_pos)) {
             break;
         }
-        if (next_pos + 10 > (size_t)recv_len) {
+        if (next_pos + 10 > resp_len) {
             break;
         }
 
         uint16_t rtype = (uint16_t)((resp[next_pos] << 8) | resp[next_pos + 1]);
-        uint32_t ttl = (uint32_t)((resp[next_pos + 4] << 24) |
-                                  (resp[next_pos + 5] << 16) |
-                                  (resp[next_pos + 6] << 8)  |
-                                  resp[next_pos + 7]);
+        uint32_t ttl   = ((uint32_t)resp[next_pos + 4] << 24) |
+                         ((uint32_t)resp[next_pos + 5] << 16) |
+                         ((uint32_t)resp[next_pos + 6] << 8)  |
+                         (uint32_t)resp[next_pos + 7];
         uint16_t rdlen = (uint16_t)((resp[next_pos + 8] << 8) | resp[next_pos + 9]);
         size_t rdata_pos = next_pos + 10;
 
-        if (rdata_pos + rdlen > (size_t)recv_len) {
+        if (rdata_pos + rdlen > resp_len) {
             break;
         }
 
         if (rtype == DNS_TYPE_A && rdlen == 4) {
             struct in_addr addr;
             memcpy(&addr.s_addr, resp + rdata_pos, 4);
-            printf("%s\t%u\tIN\tA\t%s\n", name_buf, (unsigned int)ttl, inet_ntoa(addr));
+            printf("%s.\t%u\tIN\tA\t%s\n", name_buf, (unsigned int)ttl, inet_ntoa(addr));
         } else if (rtype == DNS_TYPE_AAAA && rdlen == 16) {
             struct in6_addr addr6;
             memcpy(&addr6.s6_addr, resp + rdata_pos, 16);
             char ip6_str[INET6_ADDRSTRLEN];
             inet_ntop(AF_INET6, &addr6, ip6_str, sizeof(ip6_str));
-            printf("%s\t%u\tIN\tAAAA\t%s\n", name_buf, (unsigned int)ttl, ip6_str);
+            printf("%s.\t%u\tIN\tAAAA\t%s\n", name_buf, (unsigned int)ttl, ip6_str);
         } else if (rtype == DNS_TYPE_PTR || rtype == DNS_TYPE_CNAME || rtype == DNS_TYPE_NS) {
             const char *tname = (rtype == DNS_TYPE_PTR) ? "PTR" :
                                 (rtype == DNS_TYPE_CNAME) ? "CNAME" : "NS";
             char target_name[512];
-            if (read_dns_name(resp, (size_t)recv_len, rdata_pos, target_name, sizeof(target_name), NULL)) {
-                printf("%s\t%u\tIN\t%s\t%s\n", name_buf, (unsigned int)ttl, tname, target_name);
+            if (read_dns_name(resp, resp_len, rdata_pos, target_name, sizeof(target_name), NULL)) {
+                printf("%s.\t%u\tIN\t%s\t%s.\n", name_buf, (unsigned int)ttl, tname, target_name);
             }
         } else if (rtype == DNS_TYPE_MX && rdlen >= 3) {
             uint16_t pref = (uint16_t)((resp[rdata_pos] << 8) | resp[rdata_pos + 1]);
             char mx_host[512];
-            if (read_dns_name(resp, (size_t)recv_len, rdata_pos + 2, mx_host, sizeof(mx_host), NULL)) {
-                printf("%s\t%u\tIN\tMX\t%u %s\n", name_buf, (unsigned int)ttl, (unsigned int)pref, mx_host);
+            if (read_dns_name(resp, resp_len, rdata_pos + 2, mx_host, sizeof(mx_host), NULL)) {
+                printf("%s.\t%u\tIN\tMX\t%u %s.\n", name_buf, (unsigned int)ttl, (unsigned int)pref, mx_host);
             }
         } else if (rtype == DNS_TYPE_TXT) {
-            printf("%s\t%u\tIN\tTXT\t", name_buf, (unsigned int)ttl);
+            printf("%s.\t%u\tIN\tTXT\t", name_buf, (unsigned int)ttl);
             size_t tpos = rdata_pos;
             size_t tend = rdata_pos + rdlen;
             while (tpos < tend) {
@@ -429,8 +489,8 @@ static int query_dns_ipv6_udp(
         } else if (rtype == DNS_TYPE_SOA) {
             char mname[512], rname[512];
             size_t after_mname = rdata_pos, after_rname = 0;
-            if (read_dns_name(resp, (size_t)recv_len, rdata_pos, mname, sizeof(mname), &after_mname) &&
-                read_dns_name(resp, (size_t)recv_len, after_mname, rname, sizeof(rname), &after_rname) &&
+            if (read_dns_name(resp, resp_len, rdata_pos, mname, sizeof(mname), &after_mname) &&
+                read_dns_name(resp, resp_len, after_mname, rname, sizeof(rname), &after_rname) &&
                 after_rname + 20 <= rdata_pos + rdlen) {
                 const uint8_t *p = resp + after_rname;
                 uint32_t serial  = ((uint32_t)p[0]  << 24) | ((uint32_t)p[1]  << 16) | ((uint32_t)p[2]  << 8) | p[3];
@@ -438,20 +498,148 @@ static int query_dns_ipv6_udp(
                 uint32_t retry   = ((uint32_t)p[8]  << 24) | ((uint32_t)p[9]  << 16) | ((uint32_t)p[10] << 8) | p[11];
                 uint32_t expire  = ((uint32_t)p[12] << 24) | ((uint32_t)p[13] << 16) | ((uint32_t)p[14] << 8) | p[15];
                 uint32_t minimum = ((uint32_t)p[16] << 24) | ((uint32_t)p[17] << 16) | ((uint32_t)p[18] << 8) | p[19];
-                printf("%s\t%u\tIN\tSOA\t%s %s %u %u %u %u %u\n",
+                printf("%s.\t%u\tIN\tSOA\t%s. %s. %u %u %u %u %u\n",
                        name_buf, (unsigned int)ttl, mname, rname,
                        (unsigned int)serial, (unsigned int)refresh, (unsigned int)retry,
                        (unsigned int)expire, (unsigned int)minimum);
             }
         } else {
-            printf("%s\t%u\tIN\tTYPE%u\n", name_buf, (unsigned int)ttl, (unsigned int)rtype);
+            printf("%s.\t%u\tIN\tTYPE%u\n", name_buf, (unsigned int)ttl, (unsigned int)rtype);
         }
 
         pos = rdata_pos + rdlen;
     }
 
-    WSACleanup();
-    return 0;
+    if (count > 0 && section_title) {
+        printf("\n");
+    }
+    return pos;
+}
+
+static int run_dig_query(
+    int af,
+    const void *server_addr,
+    const char *server_str,
+    int is_auto_server,
+    const char *qname,
+    WORD qtype,
+    const char *qtype_label
+) {
+    uint8_t req_buf[512];
+    uint16_t tx_id = (uint16_t)(GetTickCount() & 0xFFFF);
+    int req_len = build_dns_query_packet(qname, qtype, tx_id, req_buf, sizeof(req_buf));
+    if (req_len <= 0) {
+        fprintf(stderr, "Failed to build DNS query packet.\n");
+        return 1;
+    }
+
+    uint8_t resp[65535];
+    double rtt_ms = 0.0;
+    const char *proto_used = "UDP";
+
+    int recv_len = send_udp_dns(af, server_addr, req_buf, req_len, resp, sizeof(resp), &rtt_ms);
+    if (recv_len >= 12 && (resp[2] & 0x02)) {
+        /* Truncated (TC=1): retry over TCP */
+        int tcp_len = send_tcp_dns(af, server_addr, req_buf, req_len, resp, sizeof(resp), &rtt_ms);
+        if (tcp_len >= 12) {
+            recv_len = tcp_len;
+            proto_used = "TCP";
+        }
+    }
+
+    if (recv_len < 12) {
+        printf(";; connection timed out; no servers could be reached\n");
+        return 1;
+    }
+
+    uint16_t resp_id = (uint16_t)((resp[0] << 8) | resp[1]);
+    uint8_t qr       = (uint8_t)((resp[2] >> 7) & 0x01);
+    uint8_t opcode   = (uint8_t)((resp[2] >> 3) & 0x0F);
+    uint8_t aa       = (uint8_t)((resp[2] >> 2) & 0x01);
+    uint8_t tc       = (uint8_t)((resp[2] >> 1) & 0x01);
+    uint8_t rd       = (uint8_t)(resp[2] & 0x01);
+    uint8_t ra       = (uint8_t)((resp[3] >> 7) & 0x01);
+    uint8_t z_bit    = (uint8_t)((resp[3] >> 6) & 0x01);
+    uint8_t ad       = (uint8_t)((resp[3] >> 5) & 0x01);
+    uint8_t cd       = (uint8_t)((resp[3] >> 4) & 0x01);
+    uint8_t rcode    = (uint8_t)(resp[3] & 0x0F);
+
+    uint16_t qdcount = (uint16_t)((resp[4] << 8) | resp[5]);
+    uint16_t ancount = (uint16_t)((resp[6] << 8) | resp[7]);
+    uint16_t nscount = (uint16_t)((resp[8] << 8) | resp[9]);
+    uint16_t arcount = (uint16_t)((resp[10] << 8) | resp[11]);
+
+    char flags_buf[128] = {0};
+    if (qr)    strncat(flags_buf, "qr ", sizeof(flags_buf) - strlen(flags_buf) - 1);
+    if (aa)    strncat(flags_buf, "aa ", sizeof(flags_buf) - strlen(flags_buf) - 1);
+    if (tc)    strncat(flags_buf, "tc ", sizeof(flags_buf) - strlen(flags_buf) - 1);
+    if (rd)    strncat(flags_buf, "rd ", sizeof(flags_buf) - strlen(flags_buf) - 1);
+    if (ra)    strncat(flags_buf, "ra ", sizeof(flags_buf) - strlen(flags_buf) - 1);
+    if (z_bit) strncat(flags_buf, "z ",  sizeof(flags_buf) - strlen(flags_buf) - 1);
+    if (ad)    strncat(flags_buf, "ad ", sizeof(flags_buf) - strlen(flags_buf) - 1);
+    if (cd)    strncat(flags_buf, "cd ", sizeof(flags_buf) - strlen(flags_buf) - 1);
+    size_t flen = strlen(flags_buf);
+    if (flen > 0 && flags_buf[flen - 1] == ' ') flags_buf[flen - 1] = '\0';
+
+    time_t now = time(NULL);
+    struct tm tm_local;
+    char when_buf[64] = "unknown";
+    if (localtime_s(&tm_local, &now) == 0) {
+        strftime(when_buf, sizeof(when_buf), "%a %b %d %H:%M:%S %Y", &tm_local);
+    }
+
+    printf("\n; <<>> mdig <<>> %s %s\n", qname, qtype_label);
+    printf(";; global options: +cmd\n");
+    printf(";; Got answer:\n");
+    printf(";; ->>HEADER<<- opcode: %s, status: %s, id: %u\n",
+           opcode_name(opcode), rcode_name(rcode), (unsigned int)resp_id);
+    printf(";; flags: %s; QUERY: %u, ANSWER: %u, AUTHORITY: %u, ADDITIONAL: %u\n\n",
+           flags_buf,
+           (unsigned int)qdcount,
+           (unsigned int)ancount,
+           (unsigned int)nscount,
+           (unsigned int)arcount);
+
+    size_t pos = 12;
+    char q_name[512];
+    if (qdcount > 0) {
+        printf(";; QUESTION SECTION:\n");
+        for (uint16_t i = 0; i < qdcount; i++) {
+            size_t next_pos = pos;
+            if (!read_dns_name(resp, (size_t)recv_len, pos, q_name, sizeof(q_name), &next_pos)) {
+                break;
+            }
+            if (next_pos + 4 > (size_t)recv_len) {
+                break;
+            }
+            uint16_t q_type  = (uint16_t)((resp[next_pos] << 8) | resp[next_pos + 1]);
+            uint16_t q_class = (uint16_t)((resp[next_pos + 2] << 8) | resp[next_pos + 3]);
+            const char *q_cls_str = (q_class == 1) ? "IN" : "CLASS?";
+            if (i == 0 && _stricmp(qtype_label, q_name) != 0) {
+                printf(";%s.\t\t\t%s\t%s\n", q_name, q_cls_str, qtype_label);
+            } else {
+                printf(";%s.\t\t\t%s\tTYPE%u\n", q_name, q_cls_str, (unsigned int)q_type);
+            }
+            pos = next_pos + 4;
+        }
+        printf("\n");
+    }
+
+    pos = print_wire_section_records(resp, (size_t)recv_len, pos, ancount, ";; ANSWER SECTION:");
+    pos = print_wire_section_records(resp, (size_t)recv_len, pos, nscount, ";; AUTHORITY SECTION:");
+    (void)print_wire_section_records(resp, (size_t)recv_len, pos, arcount, ";; ADDITIONAL SECTION:");
+
+    printf(";; Query time: %.1f msec\n", rtt_ms);
+    if (af == AF_INET6) {
+        printf(";; SERVER: %s#53(%s) (%s)\n", server_str, server_str, proto_used);
+    } else {
+        printf(";; SERVER: %s#53(%s%s) (%s)\n",
+               server_str, server_str, is_auto_server ? ", DHCP" : "", proto_used);
+    }
+    printf(";; WHEN: %s\n", when_buf);
+    printf(";; MSG SIZE  rcvd: %d\n\n", recv_len);
+
+    return (rcode == 0) ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
@@ -506,45 +694,24 @@ int main(int argc, char **argv) {
         qtype_label = qtype_str ? qtype_str : "A";
     }
 
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        fprintf(stderr, "WSAStartup failed.\n");
+        return 1;
+    }
+
     struct in_addr saddr4;
     struct in6_addr saddr6;
+    int exit_code = 1;
 
-    if (has_server && inet_pton(AF_INET6, server_str, &saddr6) == 1) {
-        return query_dns_ipv6_udp(qname, qtype, qtype_label, &saddr6, server_str);
-    }
-
-    PIP4_ARRAY dns_servers = NULL;
-    if (has_server) {
-        if (inet_pton(AF_INET, server_str, &saddr4) != 1) {
-            fprintf(stderr, "Invalid DNS server: %s\n", server_str);
-            return 1;
-        }
-        dns_servers = (PIP4_ARRAY)malloc(sizeof(IP4_ARRAY));
-        if (!dns_servers) return 1;
-        dns_servers->AddrCount = 1;
-        dns_servers->AddrArray[0] = saddr4.s_addr;
-    }
-
-    PDNS_RECORD results = NULL;
-    DNS_STATUS status = DnsQuery_A(
-        qname,
-        qtype,
-        DNS_QUERY_BYPASS_CACHE,
-        dns_servers,
-        &results,
-        NULL
-    );
-
-    printf(";; SERVER: %s%s\n", server_str, has_server ? "" : " (Windows auto/DHCP)");
-    printf(";; QUESTION: %s IN %s\n\n", qname, qtype_label);
-
-    if (status == ERROR_SUCCESS && results) {
-        print_records(results);
-        DnsRecordListFree(results, DnsFreeRecordList);
+    if (inet_pton(AF_INET6, server_str, &saddr6) == 1) {
+        exit_code = run_dig_query(AF_INET6, &saddr6, server_str, !has_server, qname, qtype, qtype_label);
+    } else if (inet_pton(AF_INET, server_str, &saddr4) == 1) {
+        exit_code = run_dig_query(AF_INET, &saddr4, server_str, !has_server, qname, qtype, qtype_label);
     } else {
-        printf(";; Query failed with status: %ld\n", (long)status);
+        fprintf(stderr, "Invalid DNS server: %s\n", server_str);
     }
 
-    free(dns_servers);
-    return (status == ERROR_SUCCESS) ? 0 : 1;
+    WSACleanup();
+    return exit_code;
 }
