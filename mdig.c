@@ -1,5 +1,6 @@
 /* Target Windows Vista / Server 2008 or later for modern networking APIs (e.g., inet_ntop) */
 #define _WIN32_WINNT 0x0600
+#define MDIG_VERSION "0.2.0"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -955,6 +956,38 @@ static int run_dig_query(
     return (rcode == 0) ? 0 : 1;
 }
 
+static void print_version(void) {
+    printf("mdig %s\n", MDIG_VERSION);
+}
+
+static void print_help(const char *prog) {
+    printf(
+        "Usage: %s [@server] [+short] [+trace] [-x <ipv4|ipv6> | <name> [TYPE]]\n"
+        "       %s -h | --help | -v | --version\n\n"
+        "A dig-like DNS lookup utility for MSYS2 / Windows.\n\n"
+        "Arguments & Options:\n"
+        "  @server          Query a specific DNS server (IPv4 or IPv6). Defaults to\n"
+        "                   the active IPv4 DNS server from Windows adapters.\n"
+        "  -x <ipv4|ipv6>   Reverse DNS lookup (builds *.in-addr.arpa or *.ip6.arpa PTR).\n"
+        "  <name>           Domain or host name to query.\n"
+        "  [TYPE]           Query record type (default: A).\n"
+        "  +short           Print concise answer values only (one per line).\n"
+        "  +trace           Trace delegation iteratively from root servers.\n"
+        "  -h, --help       Show this help message and exit.\n"
+        "  -v, --version    Print version information and exit.\n\n"
+        "Supported Record Types:\n"
+        "  A, AAAA, PTR, MX, TXT, NS, CNAME, SOA, SRV, CAA\n\n"
+        "Examples:\n"
+        "  %s example.com\n"
+        "  %s example.com SOA\n"
+        "  %s @1.1.1.1 example.com MX +short\n"
+        "  %s @2606:4700:4700::1111 example.com AAAA\n"
+        "  %s -x 8.8.8.8\n"
+        "  %s example.com NS +trace\n",
+        prog, prog, prog, prog, prog, prog, prog, prog
+    );
+}
+
 int main(int argc, char **argv) {
     char server_str[INET6_ADDRSTRLEN] = {0};
     int has_server = 0;
@@ -964,8 +997,14 @@ int main(int argc, char **argv) {
     const char *target = NULL;
     const char *qtype_str = NULL;
 
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "+short") == 0) {
+for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_help(argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
+            print_version();
+            return 0;
+        } else if (strcmp(argv[i], "+short") == 0) {
             short_mode = 1;
         } else if (strcmp(argv[i], "+trace") == 0) {
             trace_mode = 1;
@@ -985,7 +1024,7 @@ int main(int argc, char **argv) {
     }
 
     if (!target) {
-        fprintf(stderr, "Usage: mdig [@server] [+short] [+trace] [-x <ipv4|ipv6> | <name> [TYPE]]\n");
+        print_help(argv[0]);
         return 1;
     }
 
