@@ -145,6 +145,18 @@ static void print_records(PDNS_RECORD rec) {
                 }
                 printf("\n");
                 break;
+            case DNS_TYPE_SOA:
+                printf("%s\t%lu\tIN\tSOA\t%s %s %lu %lu %lu %lu %lu\n",
+                       r->pName,
+                       (unsigned long)r->dwTtl,
+                       r->Data.SOA.pNamePrimaryServer,
+                       r->Data.SOA.pNameAdministrator,
+                       (unsigned long)r->Data.SOA.dwSerialNo,
+                       (unsigned long)r->Data.SOA.dwRefresh,
+                       (unsigned long)r->Data.SOA.dwRetry,
+                       (unsigned long)r->Data.SOA.dwExpire,
+                       (unsigned long)r->Data.SOA.dwDefaultTtl);
+                break;
             default:
                 printf("%s\t%lu\tIN\tTYPE%u\n", r->pName, (unsigned long)r->dwTtl, r->wType);
                 break;
@@ -414,6 +426,23 @@ static int query_dns_ipv6_udp(
                 tpos += slen;
             }
             printf("\n");
+        } else if (rtype == DNS_TYPE_SOA) {
+            char mname[512], rname[512];
+            size_t after_mname = rdata_pos, after_rname = 0;
+            if (read_dns_name(resp, (size_t)recv_len, rdata_pos, mname, sizeof(mname), &after_mname) &&
+                read_dns_name(resp, (size_t)recv_len, after_mname, rname, sizeof(rname), &after_rname) &&
+                after_rname + 20 <= rdata_pos + rdlen) {
+                const uint8_t *p = resp + after_rname;
+                uint32_t serial  = ((uint32_t)p[0]  << 24) | ((uint32_t)p[1]  << 16) | ((uint32_t)p[2]  << 8) | p[3];
+                uint32_t refresh = ((uint32_t)p[4]  << 24) | ((uint32_t)p[5]  << 16) | ((uint32_t)p[6]  << 8) | p[7];
+                uint32_t retry   = ((uint32_t)p[8]  << 24) | ((uint32_t)p[9]  << 16) | ((uint32_t)p[10] << 8) | p[11];
+                uint32_t expire  = ((uint32_t)p[12] << 24) | ((uint32_t)p[13] << 16) | ((uint32_t)p[14] << 8) | p[15];
+                uint32_t minimum = ((uint32_t)p[16] << 24) | ((uint32_t)p[17] << 16) | ((uint32_t)p[18] << 8) | p[19];
+                printf("%s\t%u\tIN\tSOA\t%s %s %u %u %u %u %u\n",
+                       name_buf, (unsigned int)ttl, mname, rname,
+                       (unsigned int)serial, (unsigned int)refresh, (unsigned int)retry,
+                       (unsigned int)expire, (unsigned int)minimum);
+            }
         } else {
             printf("%s\t%u\tIN\tTYPE%u\n", name_buf, (unsigned int)ttl, (unsigned int)rtype);
         }
