@@ -1,6 +1,6 @@
 /* Target Windows Vista / Server 2008 or later for modern networking APIs (e.g., inet_ntop) */
 #define _WIN32_WINNT 0x0600
-#define MDIG_VERSION "0.2.1"
+#define MDIG_VERSION "0.0.1a"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -92,8 +92,9 @@ static int parse_port(const char *s, uint16_t *out_port) {
 
 /*
  * Retrieves the active DNS server from operational Windows adapters, preferring
- * IPv6 over IPv4. Returns 1 on success and writes the address into out_ip
- * (setting *out_af to AF_INET6 or AF_INET if non-NULL), otherwise returns 0.
+ * IPv6 over IPv4 while skipping loopback interfaces and deprecated fec0::/10
+ * site-local placeholders. Returns 1 on success and writes the address into
+ * out_ip (setting *out_af to AF_INET6 or AF_INET if non-NULL), otherwise 0.
  */
 static int get_preferred_dns_server(char *out_ip, size_t out_len, int *out_af) {
     ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_UNICAST;
@@ -109,18 +110,20 @@ static int get_preferred_dns_server(char *out_ip, size_t out_len, int *out_af) {
     int found = 0;
 
     if (GetAdaptersAddresses(AF_UNSPEC, flags, NULL, adapters, &size) == NO_ERROR) {
-        /* Pass 1: Prefer IPv6 DNS server */
+        /* Pass 1: Prefer real IPv6 DNS server on non-loopback adapters */
         for (PIP_ADAPTER_ADDRESSES curr = adapters; curr != NULL; curr = curr->Next) {
             if (curr->OperStatus != IfOperStatusUp) continue;
+            if (curr->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
 
             for (PIP_ADAPTER_DNS_SERVER_ADDRESS dns = curr->FirstDnsServerAddress;
                  dns != NULL; dns = dns->Next) {
                 if (dns->Address.lpSockaddr && dns->Address.lpSockaddr->sa_family == AF_INET6) {
                     struct sockaddr_in6 *sa6 = (struct sockaddr_in6 *)dns->Address.lpSockaddr;
+                    if (IN6_IS_ADDR_LOOPBACK(&sa6->sin6_addr)) continue;
+                    if (IN6_IS_ADDR_SITELOCAL(&sa6->sin6_addr)) continue;
+
                     char buf[INET6_ADDRSTRLEN];
                     if (inet_ntop(AF_INET6, &sa6->sin6_addr, buf, sizeof(buf))) {
-                        if (IN6_IS_ADDR_LOOPBACK(&sa6->sin6_addr) && dns->Next != NULL) continue;
-
                         char tmp[INET6_ADDRSTRLEN + 16];
                         int n;
                         if (IN6_IS_ADDR_LINKLOCAL(&sa6->sin6_addr) && sa6->sin6_scope_id != 0) {
@@ -140,10 +143,11 @@ static int get_preferred_dns_server(char *out_ip, size_t out_len, int *out_af) {
             if (found) break;
         }
 
-        /* Pass 2: Fallback to IPv4 DNS server */
+        /* Pass 2: Fallback to IPv4 DNS server on non-loopback adapters */
         if (!found) {
             for (PIP_ADAPTER_ADDRESSES curr = adapters; curr != NULL; curr = curr->Next) {
                 if (curr->OperStatus != IfOperStatusUp) continue;
+                if (curr->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
 
                 for (PIP_ADAPTER_DNS_SERVER_ADDRESS dns = curr->FirstDnsServerAddress;
                      dns != NULL; dns = dns->Next) {
@@ -960,9 +964,8 @@ static int run_dig_query(
     }
 
     if (recv_len < 12) {
-        if (!short_mode) {
-            printf(";; connection timed out; no servers could be reached\n");
-        }
+        fprintf(stderr, "Error: connection timed out or server %s#%u could not be reached.\n",
+                server_str, (unsigned int)port);
         return 1;
     }
 
@@ -1045,9 +1048,10 @@ static void print_version(void) {
 
 static void print_help(const char *prog) {
     printf(
+        "A dig-like DNS lookup utility for MSYS2 / Windows.\n"
+        "mdig %s\n\n"
         "Usage: %s [@server] [-p <port>] [+short] [+trace] [-x <ipv4|ipv6> | <name> [TYPE]]\n"
         "       %s -h | --help | -v | --version\n\n"
-        "A dig-like DNS lookup utility for MSYS2 / Windows.\n\n"
         "Arguments & Options:\n"
         "  @server          Query a specific DNS server (IPv4 or IPv6). Defaults to\n"
         "                   an active DNS server from Windows adapters (IPv6 preferred).\n"
@@ -1069,7 +1073,7 @@ static void print_help(const char *prog) {
         "  %s @2606:4700:4700::1111 example.com AAAA\n"
         "  %s -x 8.8.8.8\n"
         "  %s example.com NS +trace\n",
-        prog, prog, prog, prog, prog, prog, prog, prog, prog
+        MDIG_VERSION, prog, prog, prog, prog, prog, prog, prog, prog, prog
     );
 }
 
@@ -1122,8 +1126,12 @@ int main(int argc, char **argv) {
 
     if (!has_server) {
         if (!get_preferred_dns_server(server_str, sizeof(server_str), &detected_af)) {
-            server_str[0] = '\0';
+            fprintf(stderr, "Error: no active IPv6 or IPv4 DNS server found on Windows adapters.\n");
+            return 1;
         }
+    } else if (server_str[0] == '\0') {
+            fprintf(stderr, "Error: no DNS server specified after '@'.\n");
+            return 1;
     }
 
     char qname[512];
@@ -1175,7 +1183,8 @@ int main(int argc, char **argv) {
             exit_code = run_dig_query(AF_INET, &saddr4, server_str, !has_server, port,
                                       qname, qtype, qtype_label, short_mode);
         } else {
-            fprintf(stderr, "Invalid DNS server: %s\n", server_str);
+            fprintf(stderr, "Error: invalid DNS server address '%s'.\n", server_str);
+            exit_code = 1;
         }
     }
 
