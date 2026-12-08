@@ -1,5 +1,5 @@
 /* Define mdig version */
-#define MDIG_VERSION "0.0.1b"
+#define MDIG_VERSION "0.0.1c"
 
 /* Target Windows Vista / Server 2008 or later for modern networking APIs (e.g., inet_ntop) */
 #define _WIN32_WINNT 0x0600
@@ -733,8 +733,8 @@ static size_t print_wire_section_records(
     return pos;
 }
 
-/* Looks up an IPv4 address for ns_name from additional records or fallback resolver */
-static int resolve_ns_ipv4(
+/* Looks up an IPv4 (or fallback IPv6) address for ns_name from additional records or fallback resolver */
+static int resolve_ns_addr(
     const char *ns_name,
     const uint8_t *resp,
     size_t resp_len,
@@ -743,11 +743,13 @@ static int resolve_ns_ipv4(
     uint16_t arcount,
     const char *fallback_resolver_ip,
     uint16_t port,
+    int tcp_mode,
     char *out_ip,
     size_t out_len
 ) {
     size_t pos = auth_start;
     char name_buf[512];
+    char fallback_v6[INET6_ADDRSTRLEN] = {0};
 
     for (uint16_t i = 0; i < nscount; i++) {
         size_t next_pos = pos;
@@ -767,11 +769,18 @@ static int resolve_ns_ipv4(
         size_t rdata_pos = next_pos + 10;
         if (rdata_pos + rdlen > resp_len) break;
 
-        if (rtype == DNS_TYPE_A && rdlen == 4 && _stricmp(name_buf, ns_name) == 0) {
-            struct in_addr addr;
-            memcpy(&addr.s_addr, resp + rdata_pos, 4);
-            snprintf(out_ip, out_len, "%s", inet_ntoa(addr));
-            return 1;
+        if (_stricmp(name_buf, ns_name) == 0) {
+            if (rtype == DNS_TYPE_A && rdlen == 4) {
+                struct in_addr addr;
+                memcpy(&addr.s_addr, resp + rdata_pos, 4);
+                snprintf(out_ip, out_len, "%s", inet_ntoa(addr));
+                return 1;
+            }
+            if (rtype == DNS_TYPE_AAAA && rdlen == 16 && fallback_v6[0] == '\0') {
+                struct in6_addr addr6;
+                memcpy(&addr6.s6_addr, resp + rdata_pos, 16);
+                inet_ntop(AF_INET6, &addr6, fallback_v6, sizeof(fallback_v6));
+            }
         }
         pos = rdata_pos + rdlen;
     }
@@ -782,12 +791,37 @@ static int resolve_ns_ipv4(
         char *pct = strchr(clean_ip, '%');
         if (pct) *pct = '\0';
 
-        struct in_addr raddr;
-        if (inet_pton(AF_INET, clean_ip, &raddr) == 1) {
-            uint8_t qpkt[512], rbuf[2048];
-            int qlen = build_dns_query_packet_ex(ns_name, DNS_TYPE_A, 0xBEEF, 1, qpkt, sizeof(qpkt));
-            if (qlen > 0) {
-                int rlen = send_udp_dns(AF_INET, &raddr, port, qpkt, qlen, rbuf, sizeof(rbuf), NULL);
+        int raf = AF_UNSPEC;
+        struct in_addr raddr4;
+        struct in6_addr raddr6;
+        const void *raddr_ptr = NULL;
+
+        if (inet_pton(AF_INET, clean_ip, &raddr4) == 1) {
+            raf = AF_INET;
+            raddr_ptr = &raddr4;
+        } else if (inet_pton(AF_INET6, clean_ip, &raddr6) == 1) {
+            raf = AF_INET6;
+            raddr_ptr = &raddr6;
+        }
+
+        if (raddr_ptr) {
+            const WORD qtypes[2] = { DNS_TYPE_A, DNS_TYPE_AAAA };
+            for (int qi = 0; qi < 2; qi++) {
+                uint8_t qpkt[512], rbuf[2048];
+                int qlen = build_dns_query_packet_ex(ns_name, qtypes[qi], 0xBEEF, 1, qpkt, sizeof(qpkt));
+                if (qlen <= 0) continue;
+
+                int rlen = -1;
+                if (tcp_mode) {
+                    rlen = send_tcp_dns(raf, raddr_ptr, port, qpkt, qlen, rbuf, sizeof(rbuf), NULL);
+                } else {
+                    rlen = send_udp_dns(raf, raddr_ptr, port, qpkt, qlen, rbuf, sizeof(rbuf), NULL);
+                    if (rlen >= 12 && (rbuf[2] & 0x02)) {
+                        int tlen = send_tcp_dns(raf, raddr_ptr, port, qpkt, qlen, rbuf, sizeof(rbuf), NULL);
+                        if (tlen >= 12) rlen = tlen;
+                    }
+                }
+
                 if (rlen >= 12) {
                     uint16_t qdc = (uint16_t)((rbuf[4] << 8) | rbuf[5]);
                     uint16_t anc = (uint16_t)((rbuf[6] << 8) | rbuf[7]);
@@ -806,11 +840,21 @@ static int resolve_ns_ipv4(
                             snprintf(out_ip, out_len, "%s", inet_ntoa(addr));
                             return 1;
                         }
+                        if (rt == DNS_TYPE_AAAA && rl == 16 && fallback_v6[0] == '\0') {
+                            struct in6_addr addr6;
+                            memcpy(&addr6.s6_addr, rbuf + dp, 16);
+                            inet_ntop(AF_INET6, &addr6, fallback_v6, sizeof(fallback_v6));
+                        }
                         p = dp + rl;
                     }
                 }
             }
         }
+    }
+
+    if (fallback_v6[0] != '\0') {
+        snprintf(out_ip, out_len, "%s", fallback_v6);
+        return 1;
     }
 
     return 0;
@@ -854,6 +898,7 @@ static int run_trace_query(
 
         uint8_t req[512], resp[65535];
         double rtt_ms = 0.0;
+        const char *proto_used = tcp_mode ? "TCP" : "UDP";
         uint16_t tx_id = (uint16_t)((GetTickCount() + (DWORD)hop) & 0xFFFF);
         int req_len = build_dns_query_packet_ex(qname, qtype, tx_id, 0, req, sizeof(req));
         if (req_len <= 0) return 1;
@@ -865,7 +910,10 @@ static int run_trace_query(
             recv_len = send_udp_dns(current_af, saddr_ptr, port, req, req_len, resp, sizeof(resp), &rtt_ms);
             if (recv_len >= 12 && (resp[2] & 0x02)) {
                 int tcp_len = send_tcp_dns(current_af, saddr_ptr, port, req, req_len, resp, sizeof(resp), &rtt_ms);
-                if (tcp_len >= 12) recv_len = tcp_len;
+                if (tcp_len >= 12) {
+                    recv_len = tcp_len;
+                    proto_used = "TCP";
+                }
             }
         }
 
@@ -920,8 +968,8 @@ static int run_trace_query(
             } else if (nscount > 0) {
                 print_wire_section_records(resp, (size_t)recv_len, auth_start, nscount, NULL, 0);
             }
-            printf(";; Received %d bytes from %s(%s) in %.0f ms\n\n",
-                   recv_len, current_server_ip, current_server_name, rtt_ms);
+            printf(";; Received %d bytes from %s(%s) in %.0f ms (%s)\n\n",
+                   recv_len, current_server_ip, current_server_name, rtt_ms, proto_used);
         } else if (ancount > 0) {
             print_wire_section_records(resp, (size_t)recv_len, ans_pos, ancount, NULL, 1);
         }
@@ -935,8 +983,9 @@ static int run_trace_query(
         }
 
         char next_ip[INET6_ADDRSTRLEN] = {0};
-        if (!resolve_ns_ipv4(next_ns_name, resp, (size_t)recv_len, auth_start,
-                             nscount, arcount, fallback_resolver_ip, port, next_ip, sizeof(next_ip))) {
+        if (!resolve_ns_addr(next_ns_name, resp, (size_t)recv_len, auth_start,
+                             nscount, arcount, fallback_resolver_ip, port, tcp_mode,
+                             next_ip, sizeof(next_ip))) {
             break;
         }
 
@@ -1065,7 +1114,12 @@ static int run_dig_query(
 }
 
 static void print_version(void) {
-    printf("mdig %s\n", MDIG_VERSION);
+    printf("mdig %s\n\n", MDIG_VERSION);
+    printf("Hard-coded Root Hint Servers (%zu):\n", (size_t)ROOT_HINT_COUNT);
+    for (size_t i = 0; i < ROOT_HINT_COUNT; i++) {
+        printf("  %-20s  IPv4: %-15s  IPv6: %s\n",
+               ROOT_HINTS[i].name, ROOT_HINTS[i].ipv4, ROOT_HINTS[i].ipv6);
+    }
 }
 
 static void print_help(const char *prog) {
@@ -1085,7 +1139,7 @@ static void print_help(const char *prog) {
         "  +tcp             Use TCP transport directly instead of UDP.\n"
         "  +trace           Trace delegation iteratively from root servers.\n"
         "  -h, --help       Show this help message and exit.\n"
-        "  -v, --version    Print version information and exit.\n\n"
+        "  -v, --version    Print version information and hard-coded root hint servers, then exit.\n\n"
         "Supported Record Types:\n"
         "  A, AAAA, PTR, MX, TXT, NS, CNAME, SOA, SRV, CAA\n\n"
         "Examples:\n"
