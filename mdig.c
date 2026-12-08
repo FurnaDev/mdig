@@ -1,6 +1,8 @@
+/* Define mdig version */
+#define MDIG_VERSION "0.0.1b"
+
 /* Target Windows Vista / Server 2008 or later for modern networking APIs (e.g., inet_ntop) */
 #define _WIN32_WINNT 0x0600
-#define MDIG_VERSION "0.0.1a"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -323,7 +325,7 @@ static int read_dns_name(
     out_name[0] = '\0';
 
     while (pos < buf_len) {
-        if (++jumps > 32) return 0;
+        if (++jumps > 128) return 0;
 
         uint8_t len = buf[pos];
         if ((len & 0xC0) == 0xC0) {
@@ -478,24 +480,29 @@ static int send_tcp_dns(
         return -1;
     }
 
-    uint8_t tcp_req[2 + 512];
-    if ((size_t)req_len + 2 > sizeof(tcp_req)) {
+    size_t tcp_req_len = (size_t)req_len + 2;
+    uint8_t *tcp_req = (uint8_t *)malloc(tcp_req_len);
+    if (!tcp_req) {
         closesocket(sock);
         return -1;
     }
+
     tcp_req[0] = (uint8_t)((req_len >> 8) & 0xFF);
     tcp_req[1] = (uint8_t)(req_len & 0xFF);
     memcpy(tcp_req + 2, req_buf, (size_t)req_len);
 
     int total_sent = 0;
-    while (total_sent < req_len + 2) {
-        int n = send(sock, (const char *)(tcp_req + total_sent), (req_len + 2) - total_sent, 0);
+    while (total_sent < (int)tcp_req_len) {
+        int n = send(sock, (const char *)(tcp_req + total_sent), (int)tcp_req_len - total_sent, 0);
         if (n <= 0) {
+            free(tcp_req);
             closesocket(sock);
             return -1;
         }
         total_sent += n;
     }
+
+    free(tcp_req);
 
     uint8_t len_hdr[2];
     int hdr_read = 0;
@@ -572,6 +579,9 @@ static void print_formatted_rr(
             } else {
                 printf("%s.\t%u\tIN\t%s\t%s.\n", owner_name, (unsigned int)ttl, tname, target_name);
             }
+        } else {
+            fprintf(stderr, "Warning: failed to parse %s rdata at offset %zu (rdlen=%u)\n",
+                    tname, rdata_pos, (unsigned int)rdlen);
         }
     } else if (rtype == DNS_TYPE_MX && rdlen >= 3) {
         uint16_t pref = (uint16_t)((resp[rdata_pos] << 8) | resp[rdata_pos + 1]);
@@ -813,7 +823,8 @@ static int run_trace_query(
     const char *qtype_label,
     const char *fallback_resolver_ip,
     uint16_t port,
-    int short_mode
+    int short_mode,
+    int tcp_mode
 ) {
     char current_server_name[256];
     char current_server_ip[INET6_ADDRSTRLEN];
@@ -825,7 +836,7 @@ static int run_trace_query(
     snprintf(current_server_ip, sizeof(current_server_ip), "%s", ROOT_HINTS[0].ipv4);
 
     if (!short_mode) {
-        printf("\n; <<>> mdig +trace <<>> %s %s\n", qname, qtype_label);
+        printf("\n; <<>> mdig %s +trace <<>> %s %s\n", MDIG_VERSION, qname, qtype_label);
         printf(";; global options: +cmd +trace\n");
     }
 
@@ -847,10 +858,15 @@ static int run_trace_query(
         int req_len = build_dns_query_packet_ex(qname, qtype, tx_id, 0, req, sizeof(req));
         if (req_len <= 0) return 1;
 
-        int recv_len = send_udp_dns(current_af, saddr_ptr, port, req, req_len, resp, sizeof(resp), &rtt_ms);
-        if (recv_len >= 12 && (resp[2] & 0x02)) {
-            int tcp_len = send_tcp_dns(current_af, saddr_ptr, port, req, req_len, resp, sizeof(resp), &rtt_ms);
-            if (tcp_len >= 12) recv_len = tcp_len;
+        int recv_len = -1;
+        if (tcp_mode) {
+            recv_len = send_tcp_dns(current_af, saddr_ptr, port, req, req_len, resp, sizeof(resp), &rtt_ms);
+        } else {
+            recv_len = send_udp_dns(current_af, saddr_ptr, port, req, req_len, resp, sizeof(resp), &rtt_ms);
+            if (recv_len >= 12 && (resp[2] & 0x02)) {
+                int tcp_len = send_tcp_dns(current_af, saddr_ptr, port, req, req_len, resp, sizeof(resp), &rtt_ms);
+                if (tcp_len >= 12) recv_len = tcp_len;
+            }
         }
 
         if (recv_len < 12) {
@@ -940,7 +956,8 @@ static int run_dig_query(
     const char *qname,
     WORD qtype,
     const char *qtype_label,
-    int short_mode
+    int short_mode,
+    int tcp_mode
 ) {
     uint8_t req_buf[512];
     uint16_t tx_id = (uint16_t)(GetTickCount() & 0xFFFF);
@@ -952,14 +969,19 @@ static int run_dig_query(
 
     uint8_t resp[65535];
     double rtt_ms = 0.0;
-    const char *proto_used = "UDP";
+    const char *proto_used = tcp_mode ? "TCP" : "UDP";
+    int recv_len = -1;
 
-    int recv_len = send_udp_dns(af, server_addr, port, req_buf, req_len, resp, sizeof(resp), &rtt_ms);
-    if (recv_len >= 12 && (resp[2] & 0x02)) {
-        int tcp_len = send_tcp_dns(af, server_addr, port, req_buf, req_len, resp, sizeof(resp), &rtt_ms);
-        if (tcp_len >= 12) {
-            recv_len = tcp_len;
-            proto_used = "TCP";
+    if (tcp_mode) {
+        recv_len = send_tcp_dns(af, server_addr, port, req_buf, req_len, resp, sizeof(resp), &rtt_ms);
+    } else {
+        recv_len = send_udp_dns(af, server_addr, port, req_buf, req_len, resp, sizeof(resp), &rtt_ms);
+        if (recv_len >= 12 && (resp[2] & 0x02)) {
+            int tcp_len = send_tcp_dns(af, server_addr, port, req_buf, req_len, resp, sizeof(resp), &rtt_ms);
+            if (tcp_len >= 12) {
+                recv_len = tcp_len;
+                proto_used = "TCP";
+            }
         }
     }
 
@@ -1012,7 +1034,7 @@ static int run_dig_query(
         strftime(when_buf, sizeof(when_buf), "%a %b %d %H:%M:%S %Y", &tm_local);
     }
 
-    printf("\n; <<>> mdig <<>> %s %s\n", qname, qtype_label);
+    printf("\n; <<>> mdig %s <<>> %s %s\n", MDIG_VERSION, qname, qtype_label);
     printf(";; global options: +cmd\n");
     printf(";; Got answer:\n");
     printf(";; ->>HEADER<<- opcode: %s, status: %s, id: %u\n",
@@ -1050,7 +1072,7 @@ static void print_help(const char *prog) {
     printf(
         "A dig-like DNS lookup utility for MSYS2 / Windows.\n"
         "mdig %s\n\n"
-        "Usage: %s [@server] [-p <port>] [+short] [+trace] [-x <ipv4|ipv6> | <name> [TYPE]]\n"
+        "Usage: %s [@server] [-p <port>] [+short] [+tcp] [+trace] [-x <ipv4|ipv6> | <name> [TYPE]]\n"
         "       %s -h | --help | -v | --version\n\n"
         "Arguments & Options:\n"
         "  @server          Query a specific DNS server (IPv4 or IPv6). Defaults to\n"
@@ -1060,6 +1082,7 @@ static void print_help(const char *prog) {
         "  <name>           Domain or host name to query.\n"
         "  [TYPE]           Query record type (default: A).\n"
         "  +short           Print concise answer values only (one per line).\n"
+        "  +tcp             Use TCP transport directly instead of UDP.\n"
         "  +trace           Trace delegation iteratively from root servers.\n"
         "  -h, --help       Show this help message and exit.\n"
         "  -v, --version    Print version information and exit.\n\n"
@@ -1069,11 +1092,14 @@ static void print_help(const char *prog) {
         "  %s example.com\n"
         "  %s example.com SOA\n"
         "  %s @1.1.1.1 example.com MX +short\n"
+        "  %s @1.1.1.1 example.com A +tcp\n"
         "  %s @127.0.0.1 -p 5353 example.com A\n"
         "  %s @2606:4700:4700::1111 example.com AAAA\n"
         "  %s -x 8.8.8.8\n"
         "  %s example.com NS +trace\n",
-        MDIG_VERSION, prog, prog, prog, prog, prog, prog, prog, prog, prog
+        MDIG_VERSION,
+        prog, prog,
+        prog, prog, prog, prog, prog, prog, prog, prog
     );
 }
 
@@ -1084,6 +1110,7 @@ int main(int argc, char **argv) {
     uint16_t port = 53;
     int reverse_mode = 0;
     int short_mode = 0;
+    int tcp_mode = 0;
     int trace_mode = 0;
     const char *target = NULL;
     const char *qtype_str = NULL;
@@ -1097,6 +1124,8 @@ int main(int argc, char **argv) {
             return 0;
         } else if (strcmp(argv[i], "+short") == 0) {
             short_mode = 1;
+        } else if (strcmp(argv[i], "+tcp") == 0) {
+            tcp_mode = 1;
         } else if (strcmp(argv[i], "+trace") == 0) {
             trace_mode = 1;
         } else if (strcmp(argv[i], "-p") == 0) {
@@ -1130,8 +1159,8 @@ int main(int argc, char **argv) {
             return 1;
         }
     } else if (server_str[0] == '\0') {
-            fprintf(stderr, "Error: no DNS server specified after '@'.\n");
-            return 1;
+        fprintf(stderr, "Error: no DNS server specified after '@'.\n");
+        return 1;
     }
 
     char qname[512];
@@ -1160,14 +1189,8 @@ int main(int argc, char **argv) {
     int exit_code = 1;
 
     if (trace_mode) {
-        exit_code = run_trace_query(qname, qtype, qtype_label, server_str, port, short_mode);
+        exit_code = run_trace_query(qname, qtype, qtype_label, server_str, port, short_mode, tcp_mode);
     } else {
-        if (server_str[0] == '\0') {
-            fprintf(stderr, "Cannot detect an active DNS server.\n");
-            WSACleanup();
-            return 1;
-        }
-
         char clean_ip[INET6_ADDRSTRLEN];
         snprintf(clean_ip, sizeof(clean_ip), "%s", server_str);
         char *pct = strchr(clean_ip, '%');
@@ -1178,10 +1201,10 @@ int main(int argc, char **argv) {
 
         if ((detected_af == AF_INET6 || has_server) && inet_pton(AF_INET6, clean_ip, &saddr6) == 1) {
             exit_code = run_dig_query(AF_INET6, &saddr6, server_str, !has_server, port,
-                                      qname, qtype, qtype_label, short_mode);
+                                      qname, qtype, qtype_label, short_mode, tcp_mode);
         } else if (inet_pton(AF_INET, clean_ip, &saddr4) == 1) {
             exit_code = run_dig_query(AF_INET, &saddr4, server_str, !has_server, port,
-                                      qname, qtype, qtype_label, short_mode);
+                                      qname, qtype, qtype_label, short_mode, tcp_mode);
         } else {
             fprintf(stderr, "Error: invalid DNS server address '%s'.\n", server_str);
             exit_code = 1;
