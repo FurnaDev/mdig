@@ -1,29 +1,28 @@
-name: Build mdig
-
-on:
-  push:
-    branches: [ main ]
-  pull_request:
-
 jobs:
-  build-windows:
+  build-ucrt64:
     runs-on: windows-latest
     steps:
       - name: Check out repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v4
 
-      - name: Set up MSYS2
+      - name: Set up MSYS2 UCRT64
         uses: msys2/setup-msys2@v2
         with:
           msystem: ucrt64
           install: make mingw-w64-ucrt-x86_64-gcc
 
-      - name: Build with Make
+      - name: Compile mdig.exe
         shell: msys2 {0}
         run: make
 
-      - name: Smoke test CLI flags
+      - name: Upload mdig.exe artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: mdig-ucrt64
+          path: mdig.exe
+
+      - name: Verify CLI flags
         shell: msys2 {0}
         run: |
-          ./mdig.exe --version
-          ./mdig.exe --help > /dev/null
+          ./mdig.exe -v
+          ./mdig.exe -h > /dev/null
