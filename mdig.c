@@ -1,5 +1,5 @@
 /* Define mdig version */
-#define MDIG_VERSION "0.0.1c"
+#define MDIG_VERSION "0.0.1d"
 
 /* Target Windows Vista / Server 2008 or later for modern networking APIs (e.g., inet_ntop) */
 #define _WIN32_WINNT 0x0600
@@ -25,6 +25,18 @@
 
 #ifndef DNS_TYPE_CAA
 #define DNS_TYPE_CAA 257
+#endif
+
+#ifndef DNS_TYPE_DS
+#define DNS_TYPE_DS 43
+#endif
+
+#ifndef DNS_TYPE_RRSIG
+#define DNS_TYPE_RRSIG 46
+#endif
+
+#ifndef DNS_TYPE_DNSKEY
+#define DNS_TYPE_DNSKEY 48
 #endif
 
 typedef struct {
@@ -90,6 +102,55 @@ static int parse_port(const char *s, uint16_t *out_port) {
     if (*end != '\0' || val < 1 || val > 65535) return 0;
     *out_port = (uint16_t)val;
     return 1;
+}
+
+static size_t base64_encode(const uint8_t *src, size_t src_len, char *out, size_t out_cap) {
+    static const char B64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t out_pos = 0;
+
+    if (out_cap == 0) return 0;
+    out[0] = '\0';
+
+    for (size_t i = 0; i < src_len; i += 3) {
+        size_t rem = src_len - i;
+        uint32_t octet_a = src[i];
+        uint32_t octet_b = (rem > 1) ? src[i + 1] : 0;
+        uint32_t octet_c = (rem > 2) ? src[i + 2] : 0;
+        uint32_t triple  = (octet_a << 16) | (octet_b << 8) | octet_c;
+
+        size_t needed = (rem == 3) ? 4 : (rem == 2) ? 3 : 2;
+        if (out_pos + 4 >= out_cap) break;
+
+        out[out_pos++] = B64[(triple >> 18) & 0x3F];
+        out[out_pos++] = B64[(triple >> 12) & 0x3F];
+        out[out_pos++] = (needed > 2) ? B64[(triple >> 6) & 0x3F] : '=';
+        out[out_pos++] = (needed > 3) ? B64[triple & 0x3F] : '=';
+    }
+
+    out[out_pos] = '\0';
+    return out_pos;
+}
+
+static const char *rrtype_label(uint16_t rtype, char *fallback_buf, size_t fallback_cap) {
+    switch (rtype) {
+        case DNS_TYPE_A:      return "A";
+        case DNS_TYPE_AAAA:   return "AAAA";
+        case DNS_TYPE_PTR:    return "PTR";
+        case DNS_TYPE_MX:     return "MX";
+        case DNS_TYPE_TXT:    return "TXT";
+        case DNS_TYPE_NS:     return "NS";
+        case DNS_TYPE_CNAME:  return "CNAME";
+        case DNS_TYPE_SOA:    return "SOA";
+        case DNS_TYPE_SRV:    return "SRV";
+        case DNS_TYPE_CAA:    return "CAA";
+        case DNS_TYPE_DS:     return "DS";
+        case DNS_TYPE_RRSIG:  return "RRSIG";
+        case DNS_TYPE_DNSKEY: return "DNSKEY";
+        default:
+            snprintf(fallback_buf, fallback_cap, "TYPE%u", (unsigned int)rtype);
+            return fallback_buf;
+    }
 }
 
 /*
@@ -223,6 +284,10 @@ static WORD parse_qtype(const char *t) {
     if (_stricmp(t, "SOA") == 0)   return DNS_TYPE_SOA;
     if (_stricmp(t, "SRV") == 0)   return DNS_TYPE_SRV;
     if (_stricmp(t, "CAA") == 0)   return DNS_TYPE_CAA;
+    if (_stricmp(t, "CAA") == 0)    return DNS_TYPE_CAA;
+    if (_stricmp(t, "DS") == 0)     return DNS_TYPE_DS;
+    if (_stricmp(t, "RRSIG") == 0)  return DNS_TYPE_RRSIG;
+    if (_stricmp(t, "DNSKEY") == 0) return DNS_TYPE_DNSKEY;
     return DNS_TYPE_A;
 }
 
@@ -661,6 +726,100 @@ static void print_formatted_rr(
                        owner_name, (unsigned int)ttl,
                        (unsigned int)flags, (int)tag_len, tag_ptr, (int)val_len, val_ptr);
             }
+        }
+    } else if (rtype == DNS_TYPE_DS && rdlen >= 5) {
+        uint16_t key_tag     = (uint16_t)((resp[rdata_pos] << 8) | resp[rdata_pos + 1]);
+        uint8_t  algorithm   = resp[rdata_pos + 2];
+        uint8_t  digest_type = resp[rdata_pos + 3];
+        size_t   digest_len  = (size_t)rdlen - 4;
+        const uint8_t *dig   = resp + rdata_pos + 4;
+
+        if (!short_mode) {
+            printf("%s.\t%u\tIN\tDS\t", owner_name, (unsigned int)ttl);
+        }
+        printf("%u %u %u ",
+               (unsigned int)key_tag, (unsigned int)algorithm, (unsigned int)digest_type);
+        for (size_t i = 0; i < digest_len; i++) {
+            printf("%02X", (unsigned int)dig[i]);
+        }
+        printf("\n");
+    } else if (rtype == DNS_TYPE_RRSIG && rdlen >= 19) {
+        size_t rdata_end = rdata_pos + (size_t)rdlen;
+        uint16_t type_covered = (uint16_t)((resp[rdata_pos] << 8) | resp[rdata_pos + 1]);
+        uint8_t  algorithm    = resp[rdata_pos + 2];
+        uint8_t  labels       = resp[rdata_pos + 3];
+        uint32_t orig_ttl     = ((uint32_t)resp[rdata_pos + 4]  << 24) |
+                                ((uint32_t)resp[rdata_pos + 5]  << 16) |
+                                ((uint32_t)resp[rdata_pos + 6]  << 8)  |
+                                (uint32_t)resp[rdata_pos + 7];
+        uint32_t sig_exp      = ((uint32_t)resp[rdata_pos + 8]  << 24) |
+                                ((uint32_t)resp[rdata_pos + 9]  << 16) |
+                                ((uint32_t)resp[rdata_pos + 10] << 8)  |
+                                (uint32_t)resp[rdata_pos + 11];
+        uint32_t sig_inc      = ((uint32_t)resp[rdata_pos + 12] << 24) |
+                                ((uint32_t)resp[rdata_pos + 13] << 16) |
+                                ((uint32_t)resp[rdata_pos + 14] << 8)  |
+                                (uint32_t)resp[rdata_pos + 15];
+        uint16_t key_tag      = (uint16_t)((resp[rdata_pos + 16] << 8) | resp[rdata_pos + 17]);
+
+        char signer_name[512];
+        size_t after_signer = rdata_pos + 18;
+        if (read_dns_name(resp, resp_len, rdata_pos + 18, signer_name, sizeof(signer_name), &after_signer) &&
+            after_signer < rdata_end) {
+            size_t sig_len = rdata_end - after_signer;
+            size_t b64_cap = ((sig_len + 2) / 3) * 4 + 1;
+            char *sig_b64  = (char *)malloc(b64_cap);
+            char cov_buf[32];
+            const char *cov_label = rrtype_label(type_covered, cov_buf, sizeof(cov_buf));
+            if (sig_b64) {
+                base64_encode(resp + after_signer, sig_len, sig_b64, b64_cap);
+                if (short_mode) {
+                    printf("%s %u %u %u %u %u %u %s. %s\n",
+                           cov_label,
+                           (unsigned int)algorithm,
+                           (unsigned int)labels,
+                           (unsigned int)orig_ttl,
+                           (unsigned int)sig_exp,
+                           (unsigned int)sig_inc,
+                           (unsigned int)key_tag,
+                           signer_name,
+                           sig_b64);
+                } else {
+                    printf("%s.\t%u\tIN\tRRSIG\t%s %u %u %u %u %u %u %s. %s\n",
+                           owner_name,
+                           (unsigned int)ttl,
+                           cov_label,
+                           (unsigned int)algorithm,
+                           (unsigned int)labels,
+                           (unsigned int)orig_ttl,
+                           (unsigned int)sig_exp,
+                           (unsigned int)sig_inc,
+                           (unsigned int)key_tag,
+                           signer_name,
+                           sig_b64);
+                }
+                free(sig_b64);
+            }
+        }
+    } else if (rtype == DNS_TYPE_DNSKEY && rdlen >= 5) {
+        uint16_t flags     = (uint16_t)((resp[rdata_pos] << 8) | resp[rdata_pos + 1]);
+        uint8_t  protocol  = resp[rdata_pos + 2];
+        uint8_t  algorithm = resp[rdata_pos + 3];
+        size_t   key_len   = (size_t)rdlen - 4;
+        size_t   b64_cap   = ((key_len + 2) / 3) * 4 + 1;
+        char    *key_b64   = (char *)malloc(b64_cap);
+
+        if (key_b64) {
+            base64_encode(resp + rdata_pos + 4, key_len, key_b64, b64_cap);
+            if (short_mode) {
+                printf("%u %u %u %s\n",
+                       (unsigned int)flags, (unsigned int)protocol, (unsigned int)algorithm, key_b64);
+            } else {
+                printf("%s.\t%u\tIN\tDNSKEY\t%u %u %u %s\n",
+                       owner_name, (unsigned int)ttl,
+                       (unsigned int)flags, (unsigned int)protocol, (unsigned int)algorithm, key_b64);
+            }
+            free(key_b64);
         }
     } else {
         if (short_mode) {
@@ -1141,7 +1300,7 @@ static void print_help(const char *prog) {
         "  -h, --help       Show this help message and exit.\n"
         "  -v, --version    Print version information and hard-coded root hint servers, then exit.\n\n"
         "Supported Record Types:\n"
-        "  A, AAAA, PTR, MX, TXT, NS, CNAME, SOA, SRV, CAA\n\n"
+        "  A, AAAA, PTR, MX, TXT, NS, CNAME, SOA, SRV, CAA, DS, RRSIG, DNSKEY\n\n"
         "Examples:\n"
         "  %s example.com\n"
         "  %s example.com SOA\n"

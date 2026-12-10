@@ -24,3 +24,4 @@ uninstall:
 
 clean:
 	rm -f "$(TARGET)"
+

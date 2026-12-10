@@ -6,7 +6,7 @@ So I choose to start vibe coding 'mdig' using Gemini (free tier).
 I am amazed by the result.
 
 A lightweight C DNS lookup utility for Windows / MSYS2 UCRT64
-supporting A, AAAA, PTR, MX, TXT, NS, CNAME, SOA, SRV, and CAA records,
+supporting A, AAAA, PTR, MX, TXT, NS, CNAME, SOA, SRV, CAA, DS, RRSIG, DNSKEY records,
 custom ports (`-p`), `+short`, `+trace`, and TCP/UDP transport.
 
 ## Build & Install (MSYS2 UCRT64)
@@ -27,8 +27,6 @@ gcc -O2 -Wall -Wextra mdig.c -o mdig.exe -ldnsapi -liphlpapi -lws2_32
 
 Missing RR types planned to be implemented
 ANY
-DNSKEY
-DS
 HTTPS
 SVCB
 TLSA
