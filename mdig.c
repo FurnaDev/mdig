@@ -1,5 +1,5 @@
 /* Define mdig version */
-#define MDIG_VERSION "0.0.1d"
+#define MDIG_VERSION "0.0.1e"
 
 /* Target Windows Vista / Server 2008 or later for modern networking APIs (e.g., inet_ntop) */
 #define _WIN32_WINNT 0x0600
@@ -37,6 +37,10 @@
 
 #ifndef DNS_TYPE_DNSKEY
 #define DNS_TYPE_DNSKEY 48
+#endif
+
+#ifndef DNS_TYPE_TSIG
+#define DNS_TYPE_TSIG 250
 #endif
 
 typedef struct {
@@ -132,6 +136,20 @@ static size_t base64_encode(const uint8_t *src, size_t src_len, char *out, size_
     return out_pos;
 }
 
+static const char *tsig_error_name(uint16_t err, char *buf, size_t cap) {
+    switch (err) {
+        case 0:  return "NOERROR";
+        case 16: return "BADSIG";
+        case 17: return "BADKEY";
+        case 18: return "BADTIME";
+        case 19: return "BADTRUNC";
+        case 22: return "BADCOOKIE";
+        default:
+            snprintf(buf, cap, "%u", (unsigned int)err);
+            return buf;
+    }
+}
+
 static const char *rrtype_label(uint16_t rtype, char *fallback_buf, size_t fallback_cap) {
     switch (rtype) {
         case DNS_TYPE_A:      return "A";
@@ -147,6 +165,7 @@ static const char *rrtype_label(uint16_t rtype, char *fallback_buf, size_t fallb
         case DNS_TYPE_DS:     return "DS";
         case DNS_TYPE_RRSIG:  return "RRSIG";
         case DNS_TYPE_DNSKEY: return "DNSKEY";
+        case DNS_TYPE_TSIG:   return "TSIG";
         default:
             snprintf(fallback_buf, fallback_cap, "TYPE%u", (unsigned int)rtype);
             return fallback_buf;
@@ -283,11 +302,11 @@ static WORD parse_qtype(const char *t) {
     if (_stricmp(t, "CNAME") == 0) return DNS_TYPE_CNAME;
     if (_stricmp(t, "SOA") == 0)   return DNS_TYPE_SOA;
     if (_stricmp(t, "SRV") == 0)   return DNS_TYPE_SRV;
-    if (_stricmp(t, "CAA") == 0)   return DNS_TYPE_CAA;
     if (_stricmp(t, "CAA") == 0)    return DNS_TYPE_CAA;
     if (_stricmp(t, "DS") == 0)     return DNS_TYPE_DS;
     if (_stricmp(t, "RRSIG") == 0)  return DNS_TYPE_RRSIG;
     if (_stricmp(t, "DNSKEY") == 0) return DNS_TYPE_DNSKEY;
+    if (_stricmp(t, "TSIG") == 0)   return DNS_TYPE_TSIG;
     return DNS_TYPE_A;
 }
 
@@ -821,6 +840,74 @@ static void print_formatted_rr(
             }
             free(key_b64);
         }
+    } else if (rtype == DNS_TYPE_TSIG && rdlen >= 11) {
+        size_t rdata_end = rdata_pos + (size_t)rdlen;
+        char alg_name[512];
+        size_t pos = rdata_pos;
+
+        if (read_dns_name(resp, resp_len, rdata_pos, alg_name, sizeof(alg_name), &pos) &&
+            pos + 10 <= rdata_end) {
+            uint64_t time_signed =
+                ((uint64_t)resp[pos]     << 40) |
+                ((uint64_t)resp[pos + 1] << 32) |
+                ((uint64_t)resp[pos + 2] << 24) |
+                ((uint64_t)resp[pos + 3] << 16) |
+                ((uint64_t)resp[pos + 4] << 8)  |
+                (uint64_t)resp[pos + 5];
+            uint16_t fudge    = (uint16_t)((resp[pos + 6] << 8) | resp[pos + 7]);
+            uint16_t mac_size = (uint16_t)((resp[pos + 8] << 8) | resp[pos + 9]);
+            pos += 10;
+
+            if (pos + (size_t)mac_size + 6 <= rdata_end) {
+                const uint8_t *mac_ptr = resp + pos;
+                pos += (size_t)mac_size;
+
+                uint16_t orig_id    = (uint16_t)((resp[pos] << 8) | resp[pos + 1]);
+                uint16_t tsig_err   = (uint16_t)((resp[pos + 2] << 8) | resp[pos + 3]);
+                uint16_t other_len  = (uint16_t)((resp[pos + 4] << 8) | resp[pos + 5]);
+                pos += 6;
+
+                size_t mac_b64_cap = (((size_t)mac_size + 2) / 3) * 4 + 1;
+                char *mac_b64 = (char *)malloc(mac_b64_cap);
+                char err_buf[16];
+                const char *err_str = tsig_error_name(tsig_err, err_buf, sizeof(err_buf));
+
+                if (mac_b64) {
+                    base64_encode(mac_ptr, (size_t)mac_size, mac_b64, mac_b64_cap);
+                    if (short_mode) {
+                        printf("%s. %llu %u %u %s %u %s %u\n",
+                               alg_name,
+                               (unsigned long long)time_signed,
+                               (unsigned int)fudge,
+                               (unsigned int)mac_size,
+                               mac_b64,
+                               (unsigned int)orig_id,
+                               err_str,
+                               (unsigned int)other_len);
+                    } else {
+                        printf("%s.\t%u\tANY\tTSIG\t%s. %llu %u %u %s %u %s %u",
+                               owner_name,
+                               (unsigned int)ttl,
+                               alg_name,
+                               (unsigned long long)time_signed,
+                               (unsigned int)fudge,
+                               (unsigned int)mac_size,
+                               mac_b64,
+                               (unsigned int)orig_id,
+                               err_str,
+                               (unsigned int)other_len);
+                        if (other_len > 0 && pos + (size_t)other_len <= rdata_end) {
+                            printf(" ");
+                            for (uint16_t oi = 0; oi < other_len; oi++) {
+                                printf("%02X", (unsigned int)resp[pos + oi]);
+                            }
+                        }
+                        printf("\n");
+                    }
+                    free(mac_b64);
+                }
+            }
+        }
     } else {
         if (short_mode) {
             printf("TYPE%u\n", (unsigned int)rtype);
@@ -1300,7 +1387,7 @@ static void print_help(const char *prog) {
         "  -h, --help       Show this help message and exit.\n"
         "  -v, --version    Print version information and hard-coded root hint servers, then exit.\n\n"
         "Supported Record Types:\n"
-        "  A, AAAA, PTR, MX, TXT, NS, CNAME, SOA, SRV, CAA, DS, RRSIG, DNSKEY\n\n"
+        "  A, AAAA, PTR, MX, TXT, NS, CNAME, SOA, SRV, CAA, DS, RRSIG, DNSKEY, TSIG\n\n"
         "Examples:\n"
         "  %s example.com\n"
         "  %s example.com SOA\n"

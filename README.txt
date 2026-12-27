@@ -30,6 +30,7 @@ ANY
 HTTPS
 SVCB
 TLSA
-TSIG
+TSIG This adds wire parsing/display for TSIG records in responses (such as BADKEY / BADTIME / signed responses in the additional section),
+     not cryptographic TSIG request signing yet.
 
 Comments are welcome
